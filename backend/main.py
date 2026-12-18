@@ -1749,97 +1749,6 @@ Idea：{idea}
         return {"error": str(e)}
 
 
-@app.post("/agent")
-async def agent_endpoint(req: AgentReq):
-    user_msg = (req.message or "").strip()
-    if not user_msg:
-        return {"error": "message 不能为空"}
-
-    default_doc = req.doc_filters[0] if req.doc_filters else (req.doc_filter or "")
-    steps = []
-    framework_payload = None # 🆕 新增：用于捕获生成的框架数据传给前端
-    
-    # 🚨 核心修改：极度强硬的 System Prompt，逼迫大模型必须调工具
-    system_prompt = (
-        "你是 PaperPilot 智能科研 Agent。当用户意图匹配以下能力时，必须调用对应工具：\n"
-        "- 找论文/查最新 → search_arxiv\n"
-        "- 分析引用/找基石 → citation_graph\n"
-        "- 写综述 → generate_review\n"
-        "- 🚨🚨🚨【最高指令】：写论文框架、生成大纲、写Abstract/Introduction等，严禁自己直接生成纯文本，必须调用 generate_framework 工具！\n"
-        "- 中译英学术 → translate_academic\n"
-        "- 找未来方向 → future_work\n"
-        "若无工具匹配，直接回答；若能调用工具，必须优先调用。"
-    )
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_msg},
-    ]
-
-    try:
-        first = client.chat.completions.create(
-            model=CONFIG["llm_model"], messages=messages,
-            tools=AGENT_TOOLS, tool_choice="auto",
-            temperature=CONFIG["llm_temperature"],
-            timeout=CONFIG["agent_route_timeout"],
-        )
-    except Exception as e:
-        return {"mode": "fallback", "answer": f"Agent 路由失败: {e}", "steps": steps}
-
-    msg = first.choices[0].message
-    if not msg.tool_calls:
-        steps.append({"type": "thought", "content": "无需工具，直接回答"})
-        return {"mode": "direct", "answer": msg.content or "", "steps": steps}
-
-    messages.append({
-        "role": "assistant", "content": msg.content or "",
-        "tool_calls": [
-            {"id": tc.id, "type": "function",
-             "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-            for tc in msg.tool_calls
-        ],
-    })
-
-    for tc in msg.tool_calls:
-        name = tc.function.name
-        try:
-            args = json.loads(tc.function.arguments or "{}")
-        except Exception:
-            args = {}
-        steps.append({"type": "tool_call", "tool": name, "args": args})
-        try:
-            result = await asyncio.to_thread(_execute_tool_sync, name, args, default_doc)
-        except Exception as e:
-            result = {"error": str(e)}
-        steps.append({"type": "tool_result", "tool": name,
-                      "result_preview": str(result)[:CONFIG["agent_result_preview_chars"]]})
-        messages.append({"role": "tool", "tool_call_id": tc.id,
-                         "content": json.dumps(result, ensure_ascii=False)})
-        
-        # 🆕 捕获 generate_framework 的结果，赋值给 framework_payload
-        if name == "generate_framework" and "error" not in result:
-            framework_payload = result
-
-    try:
-        final = client.chat.completions.create(
-            model=CONFIG["llm_model"], messages=messages,
-            temperature=CONFIG["llm_temperature"],
-            timeout=CONFIG["agent_final_timeout"],
-        )
-        answer = final.choices[0].message.content or ""
-    except Exception as e:
-        answer = f"工具执行后汇总失败: {e}"
-
-    steps.append({"type": "thought", "content": "已汇总工具结果"})
-    
-    # 🆕 将 framework_payload 包含在返回体中
-    return {
-        "mode": "agent", 
-        "answer": answer, 
-        "steps": steps,
-        "framework_payload": framework_payload
-    }
-
-
 # ==========================================
 # 配置外发
 # ==========================================
@@ -1853,3 +1762,50 @@ def get_config():
         "relevance_medium": CONFIG["relevance_medium"],
         "page_marker_pattern": CONFIG["page_marker_pattern"],
     }
+
+# ==========================================
+# 健康检查（Docker healthcheck / 上线自检）
+# ==========================================
+@app.get("/healthz")
+def healthz():
+    try:
+        n = collection.count()
+    except Exception:
+        n = -1
+    return {"ok": n >= 0, "chunks": n}
+
+
+# ==========================================
+# Agent 2.0（Planner / Executor / Critic + SSE 流式思考链）
+# 说明：原来的单轮 @app.post("/agent") 已在上方删除；
+#       AGENT_TOOLS 与 _execute_tool_sync 保留，供 agent2 复用旧 6 个工具。
+# ==========================================
+from agent2 import build_agent2_router
+
+app.include_router(build_agent2_router({
+    "cfg": CONFIG,
+    "collection": collection,
+    "llm": call_llm,
+    "llm_stream": call_llm_stream,
+    "legacy_tool": _execute_tool_sync,
+    "parse_json_loose": parse_json_loose,
+    "load_registry": _load_registry,
+    "format_rag_context": format_rag_context,
+    "is_reference_page": is_reference_page,
+    "is_reference_type": is_reference_type,
+}))
+
+
+# ==========================================
+# 页面阅读 + 流式翻译（ops_extra：/doc_pages、/translate_stream）
+# ==========================================
+from ops_extra import build_ops_router
+
+app.include_router(build_ops_router({
+    "cfg": CONFIG,
+    "collection": collection,
+    "client": client,
+    "llm": call_llm,
+    "is_reference_page": is_reference_page,
+    "is_reference_type": is_reference_type,
+}))

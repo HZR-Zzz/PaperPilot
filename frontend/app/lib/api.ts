@@ -1,0 +1,182 @@
+/* PaperPilot 前端 API 层：所有 fetch 集中在这里，统一做 res.ok 检查与错误信息提取 */
+
+export const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
+
+export interface DocItem {
+  name: string;
+  chunks: number;
+  upload_time?: string;
+  toc?: any[];
+}
+
+async function errText(res: Response): Promise<string> {
+  let msg = `HTTP ${res.status}`;
+  try {
+    const j = await res.json();
+    if (j?.error) msg = String(j.error);
+    else if (j?.message) msg = String(j.message);
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  return msg;
+}
+
+async function postJson<T = any>(path: string, body?: any, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`${path} 失败：${await errText(res)}`);
+  return (await res.json()) as T;
+}
+
+export async function listDocs(): Promise<DocItem[]> {
+  const data = await postJson<{ docs?: DocItem[] }>("/list_docs");
+  return data.docs || [];
+}
+
+export async function getConfig(): Promise<any> {
+  const res = await fetch(`${API_BASE}/config`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`/config 失败：${await errText(res)}`);
+  return res.json();
+}
+
+export interface UploadResult {
+  status?: string;
+  success_count?: number;
+  duplicate_count?: number;
+  error_count?: number;
+  results?: Array<any>;
+}
+
+export async function uploadBatch(files: File[], force = false): Promise<UploadResult> {
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f));
+  if (force) fd.append("force", "true");
+  const res = await fetch(`${API_BASE}/upload_batch`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`上传失败：${await errText(res)}`);
+  const data = (await res.json()) as UploadResult;
+  if (data.status === "all_failed") {
+    const m = (data.results || []).map((r) => r?.message).filter(Boolean).join("；");
+    throw new Error(m || "全部上传失败");
+  }
+  return data;
+}
+
+export async function deleteDoc(name: string): Promise<void> {
+  const fd = new FormData();
+  fd.append("filename", name);
+  const res = await fetch(`${API_BASE}/delete_doc`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`删除失败：${await errText(res)}`);
+}
+
+export interface DocPage {
+  page: number;
+  text: string;
+}
+
+export async function fetchDocPages(
+  doc: string,
+  pages: number[] = [],
+  firstN = 2
+): Promise<{ page_numbers: number[]; pages: DocPage[] }> {
+  const data = await postJson<{ page_numbers?: number[]; pages?: DocPage[]; error?: string }>(
+    "/doc_pages",
+    { doc, pages, first_n: firstN }
+  );
+  if (data.error) throw new Error(data.error);
+  return { page_numbers: data.page_numbers || [], pages: data.pages || [] };
+}
+
+export interface GraphResult {
+  nodes: any[];
+  links: any[];
+  message?: string;
+  summary?: any;
+}
+
+export async function fetchGraph(doc: string, docs: string[]): Promise<GraphResult> {
+  const target = docs.length ? docs : doc ? [doc] : [];
+  return postJson<GraphResult>("/graph", {
+    doc_filter: target[0] || "",
+    doc_filters: target,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 翻译流：POST /translate_stream（SSE），事件 page_start / paras / page_done / page_error / error */
+/* ------------------------------------------------------------------ */
+export interface TranslateStreamBody {
+  doc?: string;
+  pages?: number[];
+  text?: string;
+}
+
+export async function translateStream(
+  body: TranslateStreamBody,
+  signal: AbortSignal | undefined,
+  onEvent: (ev: any) => void
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/translate_stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok || !res.body) throw new Error(`翻译失败：${await errText(res)}`);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const dispatch = (block: string) => {
+    for (const line of block.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s.startsWith("data:")) continue;
+      const payload = s.slice(5).trim();
+      if (!payload) continue;
+      try {
+        onEvent(JSON.parse(payload));
+      } catch {
+        /* 忽略坏帧 */
+      }
+    }
+  };
+
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() || "";
+    for (const b of blocks) dispatch(b);
+  }
+  if (buffer.trim()) dispatch(buffer);
+}
+
+/* ------------------------------------------------------------------ */
+/* 划词三连击：POST /text_action（translate / rewrite / academic_en） */
+/* ------------------------------------------------------------------ */
+export type TextActionKind = "translate" | "rewrite" | "academic_en";
+
+export async function textAction(
+  text: string,
+  action: TextActionKind,
+  signal?: AbortSignal
+): Promise<string> {
+  const data = await postJson<{ result?: string; error?: string }>(
+    "/text_action",
+    { text, action },
+    signal
+  );
+  if (data.error) throw new Error(String(data.error));
+  return String(data.result || "")
+    .replace(/<\/?text>/g, "")
+    .trim();
+}

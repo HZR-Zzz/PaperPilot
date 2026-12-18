@@ -14,7 +14,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -189,3 +189,10 @@ build/
 # 忽略测试用的 PDF 文件
 pdf/
 *.pdf
+
+# ===== 运行时生成 / 本地备份（不提交） =====
+backend/memory/
+backend/translate_cache/
+backend/data/
+frontend/_backup_old_ui/
+*.tsbuildinfo
