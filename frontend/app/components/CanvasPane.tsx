@@ -14,14 +14,16 @@ import {
   fetchGraph,
   textAction,
   translateStream,
+  csvToChart,
   type GraphResult,
   type TextActionKind,
+  type CsvChartResult,
 } from "../lib/api";
 import { UI } from "../uiConstants";
 import type { FrameworkPayload } from "./useAgentStream";
 import Markdown from "./Markdown";
 
-export type CanvasTab = "read" | "graph" | "framework";
+export type CanvasTab = "read" | "graph" | "framework" | "chart";
 
 /** References / Bibliography 标题识别（适配按页返回的文本：标题可能位于页首） */
 const REF_HEAD_RE = /(?:^|\n)\s*(?:References|Bibliography|参考文献)\s*(?:\r?\n|$)/i;
@@ -87,6 +89,13 @@ export default function CanvasPane(p: Props) {
   const [popupLoading, setPopupLoading] = useState(false);
   const popupRef = useRef<HTMLDivElement | null>(null);
   const popupAbort = useRef<AbortController | null>(null);
+
+  /* ---------------- CSV 图表 ---------------- */
+  const [chartType, setChartType] = useState("auto");
+  const [chartBusy, setChartBusy] = useState(false);
+  const [chartErr, setChartErr] = useState("");
+  const [chartName, setChartName] = useState("");
+  const [chartRes, setChartRes] = useState<CsvChartResult | null>(null);
   const curText = textByPage[cur];
 
   const noteRefStart = useCallback((list: { page: number; text: string }[]) => {
@@ -522,6 +531,53 @@ export default function CanvasPane(p: Props) {
     if (hit.page !== cur) setCur(hit.page);
   };
 
+  /* ---------------- CSV 图表 ---------------- */
+  const onCsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    inputEl.value = "";
+    if (!file || chartBusy) return;
+    setChartBusy(true);
+    setChartErr("");
+    setChartName(file.name);
+    setChartRes(null);
+    try {
+      const text = await file.text();
+      const data = await csvToChart(text, chartType);
+      if (data.error) {
+        setChartErr(data.error);
+      } else {
+        setChartRes(data);
+      }
+    } catch (err: any) {
+      setChartErr(String(err?.message || err));
+    } finally {
+      setChartBusy(false);
+    }
+  };
+
+  /* ---------------- 导出论文框架 Markdown ---------------- */
+  const exportFramework = () => {
+    if (!framework?.framework) return;
+    const refs = Array.isArray(framework.references) ? framework.references : [];
+    const refsText = refs.length
+      ? refs.map((r, i) => `[${i + 1}] ${r}`).join("\n")
+      : "本地知识库暂无相关文献，未生成引用。";
+    let md = String(framework.framework);
+    md += `\n\n## References\n${refsText}`;
+    if (framework.mermaid) md += `\n\n## Mermaid\n\`\`\`mermaid\n${framework.mermaid}\n\`\`\``;
+    if (framework.tikz) md += `\n\n## TikZ\n\`\`\`latex\n${framework.tikz}\n\`\`\``;
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "paper_framework.md";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   /* ---------------- 划词三连击 ---------------- */
   const handleMouseUp = (e: React.MouseEvent) => {
     const selection = window.getSelection();
@@ -597,6 +653,9 @@ export default function CanvasPane(p: Props) {
         </button>
         <button className={`pp-tab${tab === "framework" ? " on" : ""}`} onClick={() => p.onTab("framework")}>
           ✍️ 框架
+        </button>
+        <button className={`pp-tab${tab === "chart" ? " on" : ""}`} onClick={() => p.onTab("chart")}>
+          📊 图表
         </button>
         <span style={{ flex: 1 }} />
         <button className="pp-icon-btn" title="收起面板" onClick={p.onClose}>
@@ -749,6 +808,11 @@ export default function CanvasPane(p: Props) {
             </div>
           ) : (
             <div className="pp-fw">
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                <button className="pp-mini-btn primary" onClick={exportFramework}>
+                  导出 Markdown 文件
+                </button>
+              </div>
               <Markdown text={String(framework.framework || "")} />
 
               {Array.isArray(framework.references) && framework.references.length > 0 && (
@@ -785,6 +849,69 @@ export default function CanvasPane(p: Props) {
               )}
             </div>
           ))}
+
+        {/* ---------------- CSV 图表 ---------------- */}
+        {tab === "chart" && (
+          <div className="pp-chart">
+            <div className="pp-chart-bar">
+              <span className="pp-chart-label">图表类型</span>
+              <select
+                className="pp-chart-select"
+                value={chartType}
+                onChange={(e) => setChartType(e.target.value)}
+                disabled={chartBusy}
+              >
+                <option value="auto">自动推荐</option>
+                <option value="table">表格</option>
+                <option value="line">折线图</option>
+                <option value="bar">柱状图</option>
+                <option value="radar">雷达图</option>
+                <option value="radar3d">3D 雷达图</option>
+              </select>
+              <span style={{ flex: 1 }} />
+              <label className={`pp-mini-btn primary pp-chart-upload${chartBusy ? " disabled" : ""}`}>
+                {chartBusy ? "生成中…" : "上传 CSV 生成图表"}
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={onCsvFile}
+                  disabled={chartBusy}
+                  style={{ display: "none" }}
+                />
+              </label>
+            </div>
+            {chartName && <div className="pp-chart-file">文件：{chartName}</div>}
+            {chartErr && <div className="pp-chart-err">⚠ {chartErr}</div>}
+            {!chartRes && !chartBusy && !chartErr && (
+              <div className="pp-hint">
+                先选择图表类型，再上传 CSV 文件：第一列作为类别/横轴，其余数值列用于生成图表；
+                支持柱状图、折线图、雷达图、3D 雷达图或表格，并自动生成 Figure Caption。
+              </div>
+            )}
+            {chartRes && (
+              <div className="pp-chart-card">
+                <div className="pp-chart-meta">
+                  图表类型：{chartRes.chart_type || chartType}
+                  {typeof chartRes.rows === "number" ? ` · ${chartRes.rows} 行` : ""}
+                </div>
+                {chartRes.image_base64 && (
+                  <img
+                    className="pp-chart-img"
+                    src={`data:image/png;base64,${chartRes.image_base64}`}
+                    alt="CSV 图表"
+                  />
+                )}
+                {chartRes.caption && <div className="pp-chart-caption">{chartRes.caption}</div>}
+                {chartRes.table_markdown && (
+                  <>
+                    <h4>数据预览</h4>
+                    <pre className="pp-codeblock">{chartRes.table_markdown}</pre>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {popup.visible && (

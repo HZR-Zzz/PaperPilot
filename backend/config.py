@@ -88,7 +88,10 @@ CONFIG = {
     "trans_keywords_count": _int("TRANS_KEYWORDS_COUNT", 3),
 
     # ---------- arXiv ----------
-    "arxiv_categories": _list("ARXIV_CATEGORIES", ["cs.CL", "cs.CV", "cs.LG", "cs.AI", "cs.IR"]),
+    "arxiv_categories": _list("ARXIV_CATEGORIES", [
+        "cs.CL", "cs.CV", "cs.LG", "cs.AI", "cs.IR",
+        "cs.RO", "cs.SD", "cs.MA", "stat.ML", "eess.AS",
+    ]),
     "arxiv_default_category": os.getenv("ARXIV_DEFAULT_CATEGORY", "cs.CL"),
     "arxiv_max_results": _int("ARXIV_MAX_RESULTS", 10),
     "arxiv_max_results_cap": _int("ARXIV_MAX_RESULTS_CAP", 50),

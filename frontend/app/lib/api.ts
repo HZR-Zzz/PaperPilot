@@ -93,6 +93,20 @@ export async function fetchDocPages(
   return { page_numbers: data.page_numbers || [], pages: data.pages || [] };
 }
 
+export interface CsvChartResult {
+  image_base64?: string;
+  table_markdown?: string;
+  caption?: string;
+  chart_type?: string;
+  columns?: string[];
+  rows?: number;
+  error?: string;
+}
+
+export async function csvToChart(csvText: string, chartType = "auto"): Promise<CsvChartResult> {
+  return postJson<CsvChartResult>("/csv_to_chart", { csv_text: csvText, chart_type: chartType });
+}
+
 export interface GraphResult {
   nodes: any[];
   links: any[];
@@ -179,4 +193,58 @@ export async function textAction(
   return String(data.result || "")
     .replace(/<\/?text>/g, "")
     .trim();
+}
+
+/* ------------------------------------------------------------------ */
+/* arXiv 追踪：/arxiv_search、/arxiv_feedback、/arxiv_download         */
+/* ------------------------------------------------------------------ */
+export interface ArxivPaper {
+  title: string;
+  authors?: string;
+  published?: string;
+  summary?: string;
+  arxiv_url?: string;
+  github_url?: string;
+  local_relevance?: number;
+  recommend_reason?: string;
+  source?: string;
+}
+
+export interface ArxivSearchResult {
+  status?: string;
+  offline?: boolean;
+  count?: number;
+  data?: ArxivPaper[];
+  message?: string;
+  error?: string;
+}
+
+export async function searchArxiv(
+  query: string,
+  category: string,
+  maxResults: number
+): Promise<ArxivSearchResult> {
+  return postJson<ArxivSearchResult>("/arxiv_search", {
+    query,
+    category,
+    max_results: maxResults,
+  });
+}
+
+export async function arxivFeedback(
+  arxivUrl: string,
+  title: string,
+  action: "like" | "dislike"
+): Promise<{ status?: string; record?: { like: number; dislike: number }; error?: string }> {
+  return postJson("/arxiv_feedback", { arxiv_url: arxivUrl, title, action });
+}
+
+export async function downloadArxiv(
+  arxivUrl: string
+): Promise<{ status?: string; filename?: string; message?: string; error?: string }> {
+  const fd = new FormData();
+  fd.append("arxiv_url", arxivUrl);
+  const res = await fetch(`${API_BASE}/arxiv_download`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`下载失败：${await errText(res)}`);
+  return (await res.json()) as { status?: string; filename?: string; message?: string; error?: string };
 }

@@ -38,6 +38,7 @@ interface Props {
   onPage: (page: number) => void;
   onOpenGraph: () => void;
   onOpenCanvas: () => void;
+  onOpenArxiv: () => void;
   error?: string;
 }
 
@@ -103,6 +104,9 @@ export default function ChatPane(p: Props) {
         </div>
         <button className="pp-topbar-btn" onClick={p.onOpenCanvas} title="打开右侧 原文/图谱/框架 面板">
           📄 阅读面板
+        </button>
+        <button className="pp-topbar-btn" onClick={p.onOpenArxiv} title="按关键词追踪 arXiv 最新论文，可下载入库">
+          🔍 arXiv
         </button>
         <button className="pp-topbar-btn" onClick={() => fileRef.current?.click()}>
           {p.uploading ? "入库中…" : "＋ 上传文献"}

@@ -163,6 +163,52 @@ export const CSS = `
 .pp-mermaid{background:#0a0f1a;border:1px solid ${C.border};border-radius:10px;padding:10px;overflow-x:auto}
 .pp-codeblock{background:#0a0f1a;border:1px solid ${C.border};border-radius:10px;padding:10px;font-size:11.5px;color:#94a3b8;overflow-x:auto;white-space:pre;font-family:ui-monospace,Consolas,monospace}
 .pp-hint{color:${C.dim};font-size:12.5px;line-height:1.7;padding:22px 18px;text-align:center}
+.pp-chart{padding:14px}
+.pp-chart-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pp-chart-label{font-size:12px;color:${C.sub};white-space:nowrap}
+.pp-chart-select{background:#141d31;border:1px solid #2c3d5e;border-radius:8px;color:#cbd5e1;font-size:12px;padding:4px 8px;outline:none}
+.pp-chart-upload{cursor:pointer}
+.pp-chart-upload.disabled{opacity:.5;cursor:not-allowed}
+.pp-chart-file{font-size:11.5px;color:${C.dim};margin-top:8px;word-break:break-all}
+.pp-chart-err{font-size:12px;color:#fca5a5;background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.3);border-radius:8px;padding:8px 10px;margin-top:10px}
+.pp-chart-card{margin-top:12px;background:rgba(16,24,39,.75);border:1px solid ${C.border};border-radius:12px;padding:12px}
+.pp-chart-meta{font-size:12px;color:#93c5fd;font-weight:600;margin-bottom:8px}
+.pp-chart-img{display:block;width:100%;max-width:100%;border-radius:8px;border:1px solid ${C.border};background:#fff;margin-bottom:8px}
+.pp-chart-caption{font-size:12.5px;color:#cbd5e1;line-height:1.7;white-space:pre-wrap;padding-top:6px;border-top:1px solid ${C.border}}
+
+/* ---------- arXiv 追踪弹层 ---------- */
+.pp-arx-mask{position:fixed;inset:0;z-index:80;background:rgba(3,6,14,.66);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:24px}
+.pp-arx-panel{width:min(760px,100%);max-height:86vh;display:flex;flex-direction:column;background:${C.panel};border:1px solid ${C.border};border-radius:16px;box-shadow:0 24px 70px rgba(0,0,0,.5);overflow:hidden}
+.pp-arx-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid ${C.border};font-size:14px}
+.pp-arx-form{display:flex;gap:8px;padding:12px 14px 8px;flex-wrap:wrap}
+.pp-arx-input{flex:2;min-width:180px;padding:8px 10px;border-radius:9px;border:1px solid ${C.border};background:#0b1220;color:${C.text};font-size:12.5px;outline:none}
+.pp-arx-input:focus{border-color:${C.accent}}
+.pp-arx-select{flex:1;min-width:104px;padding:8px 8px;border-radius:9px;border:1px solid ${C.border};background:#0b1220;color:${C.text};font-size:12px;outline:none;cursor:pointer}
+.pp-arx-btn{padding:8px 14px;border-radius:9px;border:1px solid ${C.border};background:#16213a;color:${C.text};font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.pp-arx-btn.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+.pp-arx-btn:hover{filter:brightness(1.08)}
+.pp-arx-btn:disabled{opacity:.55;cursor:not-allowed}
+.pp-arx-status{padding:0 16px 8px;font-size:12px;color:${C.green};line-height:1.5;word-break:break-word}
+.pp-arx-status.warn{color:${C.amber}}
+.pp-arx-list{flex:1;overflow-y:auto;padding:2px 14px 14px}
+.pp-arx-item{padding:12px 2px;border-bottom:1px dashed ${C.border}}
+.pp-arx-title{font-size:13.5px;font-weight:700;color:#93c5fd;text-decoration:none;line-height:1.45;display:block;word-break:break-word}
+.pp-arx-title:hover{text-decoration:underline}
+.pp-arx-meta{font-size:11.5px;color:${C.sub};margin-top:4px;line-height:1.5}
+.pp-arx-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.pp-arx-tag{font-size:10.5px;padding:1px 7px;border-radius:4px;border:1px solid ${C.border};color:${C.dim}}
+.pp-arx-tag.g{background:rgba(52,211,153,.16);color:${C.green};border-color:transparent}
+.pp-arx-tag.b{background:rgba(79,140,255,.2);color:#dbeafe;border-color:transparent}
+.pp-arx-tag.a{background:rgba(251,191,36,.15);color:${C.amber};border-color:transparent}
+.pp-arx-reason{font-size:12px;color:#cbd5e1;margin-top:6px;line-height:1.6;font-style:italic}
+.pp-arx-summary{font-size:12px;color:${C.dim};margin-top:5px;line-height:1.6;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.pp-arx-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.pp-arx-mini{font-size:11.5px;padding:3px 9px;border-radius:6px;border:none;cursor:pointer;color:#fff;text-decoration:none;display:inline-flex;align-items:center;gap:3px}
+.pp-arx-mini:disabled{opacity:.5;cursor:not-allowed}
+.pp-arx-mini.green{background:#059669}
+.pp-arx-mini.red{background:#dc2626}
+.pp-arx-mini.purple{background:#7c3aed}
+.pp-arx-mini.ghost{background:#243049;color:#cbd5e1}
 
 /* ---------- 动效 ---------- */
 .pp-typing{display:inline-flex;gap:4px;align-items:center;padding:4px 0}

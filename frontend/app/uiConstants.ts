@@ -9,7 +9,7 @@ export const UI = {
   MIN_TRANSLATE_PARAGRAPH_LEN: 5,
   TRANSLATE_CHUNK_SIZE: 800,
   TRANSLATE_CONCURRENCY: 3,
-  ARXIV_MAX_OPTIONS: [5, 10, 20],
+  ARXIV_MAX_OPTIONS: [5, 10, 20, 50],
   // 引用跳转：References 位置识别（从这之后找才准）
   REFERENCES_DETECT_REGEX: /\n\s*(References|Bibliography)\s*\n/i,
 } as const;

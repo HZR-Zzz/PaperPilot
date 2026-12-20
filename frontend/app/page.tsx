@@ -16,6 +16,7 @@ import "katex/dist/katex.min.css";
 import Sidebar, { type ConvItem } from "./components/Sidebar";
 import ChatPane, { type Turn } from "./components/ChatPane";
 import CanvasPane, { type CanvasTab } from "./components/CanvasPane";
+import ArxivPanel from "./components/ArxivPanel";
 import { useAgentStream, type FrameworkPayload } from "./components/useAgentStream";
 import { CSS } from "./lib/theme";
 import { API_BASE, listDocs, uploadBatch, deleteDoc, type DocItem } from "./lib/api";
@@ -46,6 +47,7 @@ export default function Home() {
   const [focusNonce, setFocusNonce] = useState(0);
   const [framework, setFramework] = useState<FrameworkPayload | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [arxivOpen, setArxivOpen] = useState(false);
 
   /* ---------------- Agent 流 ---------------- */
   const stream = useAgentStream({
@@ -291,6 +293,16 @@ export default function Home() {
     setCanvasOpen(true);
   };
 
+  /* arXiv 下载入库成功后：刷新文献库、选中并打开阅读面板 */
+  const onArxivDownloaded = async (filename: string) => {
+    await refreshDocs();
+    setActiveDoc(filename);
+    setSelected((prev) => (prev.includes(filename) ? prev : [...prev, filename]));
+    setCanvasTab("read");
+    setCanvasOpen(true);
+    setFocusPage(null);
+  };
+
   /* ---------------- 渲染 ---------------- */
   return (
     <div className="pp-shell">
@@ -331,6 +343,7 @@ export default function Home() {
         uploading={uploading}
         onPage={onPage}
         onOpenGraph={openGraph}
+        onOpenArxiv={() => setArxivOpen(true)}
         onOpenCanvas={() => {
           if (!activeDoc && selected.length) setActiveDoc(selected[0]);
           setCanvasOpen(true);
@@ -351,6 +364,12 @@ export default function Home() {
         focusPage={focusPage}
         focusNonce={focusNonce}
         framework={framework}
+      />
+
+      <ArxivPanel
+        open={arxivOpen}
+        onClose={() => setArxivOpen(false)}
+        onDownloaded={onArxivDownloaded}
       />
     </div>
   );

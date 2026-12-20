@@ -158,6 +158,150 @@ def _build_version_hint(existing_name: str, new_name: str) -> str:
 # ==========================================
 # 模块一：PDF 解析与入库
 # ==========================================
+# RapidOCR 输出是"碎片框"（往往一词一框），且偶发把模型特殊标记识别成文字。
+# 这里按坐标重排：先判定单栏/双栏，再按行聚类、行内按 x 排序，拼回正常段落行。
+_OCR_SPECIAL_TOKEN_RE = re.compile(
+    r"<(?:\s*/?\s*(?:eos|bos|sos|pad|ped|unk|sep|cls|mask|s|unk)\s*)>",
+    re.IGNORECASE,
+)
+
+
+def _clean_ocr_fragment(text: str) -> str:
+    t = _OCR_SPECIAL_TOKEN_RE.sub(" ", str(text or ""))
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return ""
+    if len(t) <= 1 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", t):
+        return ""
+    return t
+
+
+def _ocr_items_to_boxes(result) -> list:
+    boxes = []
+    for item in result or []:
+        try:
+            quad, text = item[0], item[1]
+            score = float(item[2]) if len(item) > 2 and item[2] is not None else 1.0
+        except Exception:
+            continue
+        txt = _clean_ocr_fragment(text)
+        if not txt or score < 0.25:
+            continue
+        try:
+            xs = [float(p[0]) for p in quad]
+            ys = [float(p[1]) for p in quad]
+        except Exception:
+            continue
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        boxes.append({
+            "text": txt, "x0": x0, "x1": x1, "y0": y0, "y1": y1,
+            "cx": (x0 + x1) / 2.0, "cy": (y0 + y1) / 2.0,
+            "h": max(1.0, y1 - y0), "w": max(1.0, x1 - x0),
+        })
+    return boxes
+
+
+def _join_ocr_line(boxes: list) -> str:
+    boxes = sorted(boxes, key=lambda b: (b["x0"], b["y0"]))
+    out = ""
+    for b in boxes:
+        t = b["text"]
+        if not out:
+            out = t
+            continue
+        prev = out[-1]
+        nxt = t[0]
+        # 英文/数字之间补空格；中文与标点直接相接
+        need_space = prev.isascii() and prev.isalnum() and nxt.isascii() and nxt.isalnum()
+        out += (" " if need_space else "") + t
+    out = re.sub(r"\s+", " ", out).strip()
+    out = re.sub(r"\s+([,.;:!?%)\]}])", r"\1", out)
+    return out
+
+
+def _cluster_ocr_lines(boxes: list) -> list:
+    if not boxes:
+        return []
+    hs = sorted(b["h"] for b in boxes)
+    med_h = hs[len(hs) // 2]
+    lines = []
+    for b in sorted(boxes, key=lambda b: (b["cy"], b["x0"])):
+        placed = False
+        for line in lines:
+            ly0, ly1 = line["y0"], line["y1"]
+            lcy, lh = (ly0 + ly1) / 2.0, max(1.0, ly1 - ly0)
+            overlap = min(ly1, b["y1"]) - max(ly0, b["y0"])
+            if overlap > 0.45 * min(lh, b["h"]) or abs(b["cy"] - lcy) <= 0.45 * min(lh, b["h"], med_h) * 1.2:
+                line["items"].append(b)
+                line["x0"] = min(line["x0"], b["x0"])
+                line["x1"] = max(line["x1"], b["x1"])
+                line["y0"] = min(line["y0"], b["y0"])
+                line["y1"] = max(line["y1"], b["y1"])
+                placed = True
+                break
+        if not placed:
+            lines.append({
+                "items": [b], "x0": b["x0"], "x1": b["x1"],
+                "y0": b["y0"], "y1": b["y1"],
+            })
+    for line in lines:
+        line["text"] = _join_ocr_line(line["items"])
+        line["cy"] = (line["y0"] + line["y1"]) / 2.0
+    lines.sort(key=lambda l: (l["y0"], l["x0"]))
+    return [l for l in lines if l["text"]]
+
+
+def _ocr_result_to_text(result) -> str:
+    """把 RapidOCR 的碎片结果按版面重排为正常文本行；失败时退回原始顺序。"""
+    try:
+        boxes = _ocr_items_to_boxes(result)
+        if not boxes:
+            return ""
+        page_min_x = min(b["x0"] for b in boxes)
+        page_max_x = max(b["x1"] for b in boxes)
+        page_w = max(1.0, page_max_x - page_min_x)
+        mid_x = (page_min_x + page_max_x) / 2.0
+
+        left = [b for b in boxes if b["cx"] < mid_x]
+        right = [b for b in boxes if b["cx"] >= mid_x]
+        crossing = [b for b in boxes if b["x0"] < mid_x < b["x1"]]
+        # 判定双栏：左右都有足量内容、极少有框横跨中线
+        two_col = (
+            len(left) >= max(3, int(len(boxes) * 0.12))
+            and len(right) >= max(3, int(len(boxes) * 0.12))
+            and len(crossing) <= max(2, int(len(boxes) * 0.08))
+        )
+
+        if not two_col:
+            lines = _cluster_ocr_lines(boxes)
+            return "\n".join(l["text"] for l in lines)
+
+        full_boxes = [b for b in boxes if b["x0"] < mid_x - 2 and b["x1"] > mid_x + 2]
+        full_ids = {id(b) for b in full_boxes}
+        left_boxes = [b for b in boxes if id(b) not in full_ids and b["cx"] < mid_x]
+        right_boxes = [b for b in boxes if id(b) not in full_ids and b["cx"] >= mid_x]
+        full_lines = _cluster_ocr_lines(full_boxes)
+        left_lines = _cluster_ocr_lines(left_boxes)
+        right_lines = _cluster_ocr_lines(right_boxes)
+
+        out = []
+        li = ri = 0
+        for fl in sorted(full_lines, key=lambda l: l["y0"]):
+            # 输出位于该通栏行上方的左右栏行（左栏读完再右栏）
+            while li < len(left_lines) and left_lines[li]["cy"] < fl["y0"]:
+                out.append(left_lines[li]["text"]); li += 1
+            while ri < len(right_lines) and right_lines[ri]["cy"] < fl["y0"]:
+                out.append(right_lines[ri]["text"]); ri += 1
+            out.append(fl["text"])
+        out.extend(l["text"] for l in left_lines[li:])
+        out.extend(l["text"] for l in right_lines[ri:])
+        return "\n".join(t for t in out if t)
+    except Exception as e:
+        print(f"⚠️ OCR 版面重排失败，改用原始顺序: {e}")
+        return "\n".join(str(line[1]) for line in (result or []) if len(line) > 1 and line[1])
+
+
 def _parse_pdf_bytes(contents: bytes, filename: str):
     doc = fitz.open(stream=contents, filetype="pdf")
     text_splitter = RecursiveCharacterTextSplitter(
@@ -183,7 +327,7 @@ def _parse_pdf_bytes(contents: bytes, filename: str):
             try:
                 result, _ = ocr_engine(img_bytes)
                 if result:
-                    page_text = "\n".join([line[1] for line in result])
+                    page_text = _ocr_result_to_text(result)
             except Exception as e:
                 print(f"⚠️ 本地 OCR 失败: {e}")
 
@@ -815,6 +959,9 @@ def _load_mock_arxiv() -> list:
 
 @retry(wait=wait_fixed(2), stop=stop_after_attempt(2))
 def _fetch_arxiv_live(query: str, category: str, max_results: int) -> list:
+    is_all = (category or "").strip().lower() in {"all", "*"}
+    if is_all:
+        category = ""
     if _looks_like_arxiv_category(query) and not category:
         category = query
         query = ""
@@ -823,7 +970,13 @@ def _fetch_arxiv_live(query: str, category: str, max_results: int) -> list:
         parts.append(f"all:{query}")
     if category:
         parts.append(f"cat:{category}")
-    search_q = "+AND+".join(parts) if parts else f"cat:{CONFIG['arxiv_default_category']}"
+    if parts:
+        search_q = "+AND+".join(parts)
+    elif is_all:
+        # 全部分类 + 无关键词：按最新提交取全站论文
+        search_q = "all:*"
+    else:
+        search_q = f"cat:{CONFIG['arxiv_default_category']}"
 
     url = (
         "http://export.arxiv.org/api/query"
@@ -913,7 +1066,9 @@ def _generate_recommend_reason(paper: dict, local_score: float, top_source: str)
 async def arxiv_search(req: ArxivReq):
     query = (req.query or "").strip()
     category = (req.category or "").strip()
-    if category and not _looks_like_arxiv_category(category):
+    if category.lower() in {"all", "*"}:
+        category = "all"
+    elif category and not _looks_like_arxiv_category(category):
         category = CONFIG["arxiv_default_category"]
     if not category:
         category = CONFIG["arxiv_default_category"]
