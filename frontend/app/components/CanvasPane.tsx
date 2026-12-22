@@ -18,6 +18,7 @@ import {
   type GraphResult,
   type TextActionKind,
   type CsvChartResult,
+  type TocItem,
 } from "../lib/api";
 import { UI } from "../uiConstants";
 import type { FrameworkPayload } from "./useAgentStream";
@@ -68,6 +69,12 @@ export default function CanvasPane(p: Props) {
   const [msg, setMsg] = useState("");
   const trAbort = useRef<AbortController | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // 标题树（PDF 书签目录）与双栏联动滚动
+  const [toc, setToc] = useState<TocItem[]>([]);
+  const [syncScroll, setSyncScroll] = useState(true);
+  const origColRef = useRef<HTMLDivElement | null>(null);
+  const trColRef = useRef<HTMLDivElement | null>(null);
+  const syncLock = useRef<{ src: "L" | "R" | null; until: number }>({ src: null, until: 0 });
   const focusRef = useRef<number | null>(focusPage);
   focusRef.current = focusPage;
   // 引用 chip 跳转高光：{ page, seq }；seq 变化强制重播动画（同页重复点击也能看到）
@@ -127,6 +134,7 @@ export default function CanvasPane(p: Props) {
     if (!open) return;
     if (!doc) {
       setPageNums([]);
+      setToc([]);
       setTextByPage({});
       setTrByPage({});
       setCur(0);
@@ -135,6 +143,7 @@ export default function CanvasPane(p: Props) {
     }
     let alive = true;
     setMsg("");
+    setToc([]);
     setTextByPage({});
     setTrByPage({});
     setRefHl(null);
@@ -144,6 +153,7 @@ export default function CanvasPane(p: Props) {
       .then((r) => {
         if (!alive) return;
         setPageNums(r.page_numbers);
+        if (r.toc && r.toc.length) setToc(r.toc);
         noteRefStart(r.pages);
         const m: Record<number, string> = {};
         r.pages.forEach((x) => (m[x.page] = x.text));
@@ -169,7 +179,11 @@ export default function CanvasPane(p: Props) {
       .catch(() => undefined);
     // 等本帧渲染出目标页后再回到顶部
     const raf = requestAnimationFrame(() =>
-      requestAnimationFrame(() => bodyRef.current?.scrollTo({ top: 0, behavior: "smooth" })),
+      requestAnimationFrame(() => {
+        bodyRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+        origColRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+        trColRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      }),
     );
     return () => {
       alive = false;
@@ -228,6 +242,42 @@ export default function CanvasPane(p: Props) {
     }
   }, [tab]);
   useEffect(() => () => trAbort.current?.abort(), []);
+
+  // 切页 / 换文献后：双栏各自回到顶部（双栏是独立滚动容器）
+  useEffect(() => {
+    if (tab !== "read") return;
+    origColRef.current?.scrollTo({ top: 0 });
+    trColRef.current?.scrollTo({ top: 0 });
+    syncLock.current = { src: null, until: 0 };
+  }, [cur, doc, tab]);
+
+  // 双栏联动滚动：按可滚动进度比例同步；短时间锁防止两侧互相触发抖动
+  const handleColScroll = (src: "L" | "R") => {
+    if (!syncScroll) return;
+    const now = Date.now();
+    if (syncLock.current.src && syncLock.current.src !== src && now < syncLock.current.until) return;
+    syncLock.current = { src, until: now + 140 };
+    const from = src === "L" ? origColRef.current : trColRef.current;
+    const to = src === "L" ? trColRef.current : origColRef.current;
+    if (!from || !to) return;
+    const mf = from.scrollHeight - from.clientHeight;
+    const mt = to.scrollHeight - to.clientHeight;
+    if (mf <= 0 || mt <= 0) return;
+    const ratio = Math.max(0, Math.min(1, from.scrollTop / mf));
+    to.scrollTop = ratio * mt;
+  };
+
+  // 标题树跳转：定位到章节所在页（未加载则懒加载）
+  const jumpToToc = (pg: number) => {
+    if (!pg || !doc) return;
+    setCur(pg);
+    setPageNums((prev) => (prev.includes(pg) ? prev : [...prev, pg].sort((a, b) => a - b)));
+    if (textByPage[pg] === undefined) {
+      fetchDocPages(doc, [pg])
+        .then((r) => mergePages(r.pages))
+        .catch((e) => setMsg(String(e?.message || e)));
+    }
+  };
 
   const goPage = (delta: number) => {
     if (!pageNums.length) return;
@@ -668,7 +718,7 @@ export default function CanvasPane(p: Props) {
         </button>
       </div>
 
-      <div className="pp-canvas-body" ref={bodyRef}>
+      <div className={`pp-canvas-body${tab === "read" && doc ? " read-mode" : ""}`} ref={bodyRef}>
         {/* ---------------- 原文 / 译文 ---------------- */}
         {tab === "read" &&
           (!doc ? (
@@ -691,12 +741,36 @@ export default function CanvasPane(p: Props) {
                 >
                   ›
                 </button>
+                {toc.length > 0 && (
+                  <select
+                    className="pp-toc-select"
+                    title="标题树导航（PDF 书签目录）"
+                    value=""
+                    onChange={(e) => jumpToToc(Number(e.target.value))}
+                  >
+                    <option value="">📑 目录（{toc.length}）</option>
+                    {toc
+                      .filter((t) => t.level >= 1 && t.level <= 3)
+                      .map((t, i) => (
+                        <option key={`${t.page}-${i}`} value={t.page}>
+                          {"　".repeat(Math.max(0, t.level - 1)) + (t.level > 1 ? "└ " : "") + t.title}
+                        </option>
+                      ))}
+                  </select>
+                )}
                 <span className="sp" />
                 {flash && flash.page === cur && (
                   <span className="pp-jump-tag">已定位到第 {cur} 页</span>
                 )}
                 {locating && <span className="pp-spin" title="正在定位引用…" />}
                 {trBusyHere && <span className="pp-spin" title="翻译中" />}
+                <button
+                  className={`pp-mini-btn${syncScroll ? " primary" : ""}`}
+                  title="开启/关闭原文与译文的联动滚动"
+                  onClick={() => setSyncScroll((v) => !v)}
+                >
+                  ⇅ 同步滚动{syncScroll ? "：开" : "：关"}
+                </button>
                 <button
                   className="pp-mini-btn primary"
                   disabled={trBusy !== null || !cur}
@@ -711,7 +785,11 @@ export default function CanvasPane(p: Props) {
               )}
 
               <div className="pp-reader" onMouseUp={handleMouseUp}>
-                <div className="pp-col">
+                <div
+                  className="pp-col"
+                  ref={origColRef}
+                  onScroll={() => handleColScroll("L")}
+                >
                   <div className="pp-col-title">
                     <span>原文 · ORIGINAL</span>
                     <span>{doc}</span>
@@ -753,7 +831,11 @@ export default function CanvasPane(p: Props) {
                     )}
                   </div>
                 </div>
-                <div className="pp-col">
+                <div
+                  className="pp-col"
+                  ref={trColRef}
+                  onScroll={() => handleColScroll("R")}
+                >
                   <div className="pp-col-title">
                     <span>译文 · 中文</span>
                     <span>{curTr ? "已缓存" : ""}</span>

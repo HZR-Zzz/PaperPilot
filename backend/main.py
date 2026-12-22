@@ -1963,4 +1963,5 @@ app.include_router(build_ops_router({
     "llm": call_llm,
     "is_reference_page": is_reference_page,
     "is_reference_type": is_reference_type,
+    "load_registry": _load_registry,
 }))

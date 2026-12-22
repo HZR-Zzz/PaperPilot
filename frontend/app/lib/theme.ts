@@ -126,7 +126,13 @@ export const CSS = `
 .pp-tab:hover{color:${C.text};background:#f4f7fc}
 .pp-tab.on{background:${C.accentSoft};color:#2f54eb;font-weight:600}
 .pp-canvas-body{flex:1;overflow-y:auto;min-height:0}
-.pp-reader-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid ${C.border};position:sticky;top:0;background:#ffffff;z-index:2}
+/* 阅读页签：双栏各自滚动，便于原文/译文联动滚动 */
+.pp-canvas-body.read-mode{overflow:hidden;display:flex;flex-direction:column}
+.pp-canvas-body.read-mode .pp-reader{flex:1;min-height:0;overflow:hidden}
+.pp-canvas-body.read-mode .pp-col{overflow-y:auto;min-height:0;min-width:0}
+.pp-toc-select{max-width:168px;height:26px;padding:0 6px;border-radius:7px;border:1px solid #dfe6f3;background:#ffffff;color:#3f4a5c;font-size:12px;outline:none;cursor:pointer}
+.pp-toc-select:focus{border-color:${C.accent}}
+.pp-reader-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid ${C.border};position:sticky;top:0;background:#ffffff;z-index:2;flex-wrap:wrap}
 .pp-reader-bar .sp{flex:1}
 .pp-mini-btn{padding:4px 10px;border-radius:8px;border:1px solid #dfe6f3;background:#ffffff;color:#3f4a5c;font-size:12px;cursor:pointer}
 .pp-mini-btn:hover{border-color:${C.accent};color:#2f54eb}
@@ -250,5 +256,9 @@ export const CSS = `
   .pp-cards{grid-template-columns:1fr}
   .pp-reader{grid-template-columns:1fr}
   .pp-col + .pp-col{border-left:none;border-top:1px solid ${C.border}}
+  /* 窄屏恢复整页共享滚动，避免双栏固定高度挤压 */
+  .pp-canvas-body.read-mode{overflow-y:auto;display:block}
+  .pp-canvas-body.read-mode .pp-reader{overflow:visible}
+  .pp-canvas-body.read-mode .pp-col{overflow:visible}
 }
 `;

@@ -42,7 +42,7 @@ interface Props {
   error?: string;
 }
 
-const SUGGESTIONS: Array<{ icon: string; title: string; desc: string; prompt?: string; kind?: "graph" | "upload" }> = [
+const SUGGESTIONS: Array<{ icon: string; title: string; desc: string; prompt?: string; kind?: "graph" }> = [
   { icon: "📖", title: "读懂这篇论文", desc: "这篇论文的核心贡献是什么？请分三点说明", prompt: "这篇论文的核心贡献是什么？请分三点说明，并标注页码。" },
   { icon: "🧮", title: "算一算指标", desc: "用 python_eval 把 BLEU 从 41.0 提到 41.8 算成百分比", prompt: "把 BLEU 从 41.0 提升到 41.8，提升百分比是多少？请用 python_eval 计算，并说明它对不上之前哪项结论。" },
   { icon: "🕸", title: "生成引用图谱", desc: "点一下直接打开右侧「引用图谱」页签，从已选文献挖基石论文", kind: "graph" },
@@ -52,7 +52,6 @@ const SUGGESTIONS: Array<{ icon: string; title: string; desc: string; prompt?: s
 export default function ChatPane(p: Props) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
   // 自动滚动到底部
@@ -108,9 +107,6 @@ export default function ChatPane(p: Props) {
         <button className="pp-topbar-btn" onClick={p.onOpenArxiv} title="按关键词追踪 arXiv 最新论文，可下载入库">
           🔍 arXiv
         </button>
-        <button className="pp-topbar-btn" onClick={() => fileRef.current?.click()}>
-          {p.uploading ? "入库中…" : "＋ 上传文献"}
-        </button>
       </div>
 
       {/* 消息滚动区 */}
@@ -127,7 +123,6 @@ export default function ChatPane(p: Props) {
                   className="pp-card"
                   onClick={() => {
                     if (s.kind === "graph") p.onOpenGraph();
-                    else if (s.kind === "upload") fileRef.current?.click();
                     else if (s.prompt) p.setInput(s.prompt);
                   }}
                 >
@@ -141,7 +136,7 @@ export default function ChatPane(p: Props) {
 
             <div className="pp-kbd">
               {p.docCount === 0 ? (
-                <>还没有文献 · 直接拖入 PDF，或 <kbd>上方按钮上传</kbd></>
+                <>还没有文献 · 直接拖入 PDF，或 <kbd>点左侧「上传 PDF 到文献库」</kbd></>
               ) : (
                 <>已入库 {p.docCount} 篇 · 在左侧勾选文献可做多篇对比 · <kbd>Enter</kbd> 发送 / <kbd>Shift+Enter</kbd> 换行</>
               )}
@@ -209,14 +204,6 @@ export default function ChatPane(p: Props) {
           )}
 
           <div className="pp-input-row">
-            <button
-              className="pp-icon-btn"
-              title="上传 PDF 到文献库"
-              onClick={() => fileRef.current?.click()}
-              style={{ marginBottom: 4 }}
-            >
-              📎
-            </button>
             <textarea
               ref={taRef}
               className="pp-input"
@@ -249,26 +236,13 @@ export default function ChatPane(p: Props) {
           </div>
 
           <div className="pp-composer-hint">
-            <span>内容由大模型生成，页码引用已通过 Critic 校验；重要结论请点引用回原文核对</span>
+            <span>内容由 AI 生成，仅供参考；页码引用经自动校验，重要结论请点 [Page N] 回原文核对</span>
             <span>{p.input.length}/4000</span>
           </div>
         </div>
       </div>
 
       {dragOver && <div className="pp-drop">松开鼠标，上传 PDF 到文献库</div>}
-
-      <input
-        ref={fileRef}
-        type="file"
-        accept=".pdf"
-        multiple
-        style={{ display: "none" }}
-        onChange={(e) => {
-          const fs = Array.from(e.target.files || []);
-          e.target.value = "";
-          if (fs.length) p.onUploadFiles(fs);
-        }}
-      />
     </div>
   );
 }

@@ -80,17 +80,29 @@ export interface DocPage {
   text: string;
 }
 
+export interface TocItem {
+  level: number;
+  title: string;
+  page: number;
+}
+
 export async function fetchDocPages(
   doc: string,
   pages: number[] = [],
   firstN = 2
-): Promise<{ page_numbers: number[]; pages: DocPage[] }> {
-  const data = await postJson<{ page_numbers?: number[]; pages?: DocPage[]; error?: string }>(
-    "/doc_pages",
-    { doc, pages, first_n: firstN }
-  );
+): Promise<{ page_numbers: number[]; pages: DocPage[]; toc: TocItem[] }> {
+  const data = await postJson<{
+    page_numbers?: number[];
+    pages?: DocPage[];
+    toc?: TocItem[];
+    error?: string;
+  }>("/doc_pages", { doc, pages, first_n: firstN });
   if (data.error) throw new Error(data.error);
-  return { page_numbers: data.page_numbers || [], pages: data.pages || [] };
+  return {
+    page_numbers: data.page_numbers || [],
+    pages: data.pages || [],
+    toc: data.toc || [],
+  };
 }
 
 export interface CsvChartResult {

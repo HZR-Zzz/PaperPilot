@@ -332,6 +332,194 @@ def _push_chunk(ctx: Dict[str, Any], source: str, page: Any, text: str) -> None:
     ctx["chunks"].append({"source": source, "page": pg, "text": text})
 
 
+_BM25_STOP = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+    "what", "which", "how", "why", "does", "did", "can", "could", "about", "into", "than",
+    "then", "their", "there", "these", "those", "will", "would", "should", "your", "you",
+    "论文", "文章", "什么", "怎么", "如何", "这个", "那个", "以及", "其中", "是否", "可以",
+}
+
+
+def _bm25_tokens(text: str) -> List[str]:
+    """中英混合分词：英文/数字按词切，中文按二元组切，过滤停用词。"""
+    s = (text or "").lower()
+    toks: List[str] = []
+    for t in re.findall(r"[a-z]+|\d+(?:\.\d+)?", s):
+        if len(t) >= 2 and t not in _BM25_STOP:
+            toks.append(t)
+    for run in re.findall(r"[\u4e00-\u9fff]+", s):
+        if len(run) == 1:
+            if run not in _BM25_STOP:
+                toks.append(run)
+        else:
+            for i in range(len(run) - 1):
+                bg = run[i:i + 2]
+                if bg not in _BM25_STOP:
+                    toks.append(bg)
+    return toks
+
+
+def _build_bm25_index(deps: Dict[str, Any], collection: Any, docs: List[str], where: Dict[str, Any]) -> Dict[str, Any]:
+    """按当前文献范围构建 BM25 倒排（带缓存；文献库块数变化时自动重建）。"""
+    cache = deps.setdefault("_bm25_cache", {})
+    try:
+        total = int(collection.count())
+    except Exception:
+        total = -1
+    key = ("|".join(sorted(docs)), total)
+    if key in cache:
+        return cache[key]
+
+    max_docs = int((deps.get("cfg") or {}).get("bm25_max_docs", 12000) or 12000)
+    getk: Dict[str, Any] = {"include": ["documents", "metadatas"]}
+    if where:
+        getk["where"] = where
+    if max_docs > 0:
+        getk["limit"] = max_docs
+    try:
+        got = collection.get(**getk)
+    except TypeError:
+        getk.pop("limit", None)
+        got = collection.get(**getk)
+
+    docs_text = got.get("documents") or []
+    metas = got.get("metadatas") or []
+    items: List[Dict[str, Any]] = []
+    df: Dict[str, int] = {}
+    total_len = 0
+    for text, meta in zip(docs_text, metas):
+        meta = meta or {}
+        if _is_ref_meta(deps, meta, meta.get("page")):
+            continue
+        toks = _bm25_tokens(str(text or ""))
+        if not toks:
+            continue
+        tf: Dict[str, int] = {}
+        for t in toks:
+            tf[t] = tf.get(t, 0) + 1
+        for t in tf:
+            df[t] = df.get(t, 0) + 1
+        items.append({"text": str(text or ""), "meta": meta, "tf": tf, "dl": len(toks)})
+        total_len += len(toks)
+
+    index = {
+        "items": items,
+        "df": df,
+        "n": len(items),
+        "avgdl": (total_len / len(items)) if items else 0.0,
+    }
+    # 只保留最近 4 个范围的索引，避免多文献切换时内存持续增长
+    if len(cache) >= 4:
+        cache.clear()
+    cache[key] = index
+    return index
+
+
+def _bm25_rank(deps: Dict[str, Any], collection: Any, query: str, docs: List[str],
+               where: Dict[str, Any], k: int) -> List[Dict[str, Any]]:
+    q_terms = list(dict.fromkeys(_bm25_tokens(query)))[:24]
+    if not q_terms:
+        return []
+    index = _build_bm25_index(deps, collection, docs, where)
+    items, df, n, avgdl = index["items"], index["df"], index["n"], index["avgdl"]
+    if not n or avgdl <= 0:
+        return []
+    k1, b = 1.5, 0.75
+    idf = {
+        t: math.log(1.0 + (n - df.get(t, 0) + 0.5) / (df.get(t, 0) + 0.5))
+        for t in q_terms
+    }
+    scored = []
+    for it in items:
+        tf_map = it["tf"]
+        s = 0.0
+        for t in q_terms:
+            f = tf_map.get(t)
+            if not f:
+                continue
+            denom = f + k1 * (1.0 - b + b * it["dl"] / avgdl)
+            s += idf[t] * (f * (k1 + 1.0) / denom)
+        if s > 0:
+            scored.append((s, it))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {"text": it["text"], "meta": it["meta"], "score": s, "via": "bm25"}
+        for s, it in scored[: max(k * 3, 12)]
+    ]
+
+
+def _hybrid_retrieve(deps: Dict[str, Any], collection: Any, query: str, docs: List[str],
+                     where: Dict[str, Any], k: int) -> tuple[List[Dict[str, Any]], str]:
+    """Dense(Chroma) + BM25 稀疏检索 → RRF 融合 → 词项覆盖轻量重排。"""
+    cfg = deps.get("cfg") or {}
+    pool_k = max(int(cfg.get("hybrid_pool_k", k * 4)), k)
+    rrf_k = float(cfg.get("hybrid_rrf_k", 60) or 60)
+    w_dense = float(cfg.get("hybrid_dense_weight", 1.0) or 1.0)
+    w_bm25 = float(cfg.get("hybrid_bm25_weight", 1.0) or 1.0)
+    err = ""
+
+    dense_hits: List[Dict[str, Any]] = []
+    qk: Dict[str, Any] = {"query_texts": [query], "n_results": pool_k}
+    if where:
+        qk["where"] = where
+    try:
+        res = collection.query(**qk)
+        if res and res.get("documents") and res["documents"][0]:
+            for text, meta in zip(res["documents"][0], res["metadatas"][0]):
+                meta = meta or {}
+                if _is_ref_meta(deps, meta, meta.get("page")):
+                    continue
+                dense_hits.append({"text": str(text or ""), "meta": meta, "via": "dense"})
+    except Exception as e:  # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"
+
+    sparse_hits: List[Dict[str, Any]] = []
+    try:
+        sparse_hits = _bm25_rank(deps, collection, query, docs, where, k)
+    except Exception as e:  # noqa: BLE001
+        err = (err + " | " if err else "") + f"bm25: {type(e).__name__}: {e}"
+
+    # RRF 融合（按文本去重，保留两路排名）
+    fused: Dict[str, Dict[str, Any]] = {}
+    for rank, hit in enumerate(dense_hits, 1):
+        key = hit["text"][:160]
+        slot = fused.setdefault(key, {"text": hit["text"], "meta": hit["meta"], "score": 0.0,
+                                      "via": [], "q_terms": set()})
+        slot["score"] += w_dense / (rrf_k + rank)
+        slot["via"].append("dense")
+    for rank, hit in enumerate(sparse_hits, 1):
+        key = hit["text"][:160]
+        slot = fused.setdefault(key, {"text": hit["text"], "meta": hit["meta"], "score": 0.0,
+                                      "via": [], "q_terms": set()})
+        slot["score"] += w_bm25 / (rrf_k + rank)
+        slot["via"].append("bm25")
+        slot["q_terms"] = set(hit.get("q_terms") or [])
+
+    q_terms = list(dict.fromkeys(_bm25_tokens(query)))[:24]
+    q_lower = query.strip().lower()
+    ranked: List[Dict[str, Any]] = []
+    for slot in fused.values():
+        text = slot["text"]
+        # 轻量重排：RRF 分为主，叠加查询词覆盖率与整串命中加成（不额外调模型）
+        toks_text = text.lower()
+        cover = 0.0
+        if q_terms:
+            hit_terms = sum(1 for t in q_terms if t in toks_text)
+            cover = hit_terms / len(q_terms)
+        phrase_bonus = 0.002 if len(q_lower) >= 4 and q_lower in toks_text else 0.0
+        final = slot["score"] * (0.8 + 0.2 * cover) + phrase_bonus
+        meta = slot["meta"]
+        ranked.append({
+            "text": text,
+            "source": meta.get("source", "未知文献"),
+            "page": meta.get("page"),
+            "score": final,
+            "via": "+".join(slot["via"]),
+        })
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    return ranked[: pool_k], err
+
+
 def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     deps = ctx["deps"]
     cfg = deps.get("cfg") or {}
@@ -342,27 +530,43 @@ def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     if isinstance(docs, str):
         docs = [docs]
     docs = [str(d) for d in (docs or []) if str(d).strip()]
-    qk: Dict[str, Any] = {"query_texts": [query], "n_results": k}
     where = _where_for(docs)
-    if where:
-        qk["where"] = where
-    err = ""
-    try:
-        res = collection.query(**qk)
-    except Exception as e:  # noqa: BLE001
-        res, err = None, f"{type(e).__name__}: {e}"
 
-    # 稀疏兜底：query 里的英文 token / 小数 / 希腊字母做精确包含匹配
+    hybrid_on = bool(cfg.get("hybrid_retrieval", True))
+    hits: List[Dict[str, Any]] = []
+    err = ""
+    if hybrid_on:
+        hits, err = _hybrid_retrieve(deps, collection, query, docs, where, k)
+    else:
+        qk: Dict[str, Any] = {"query_texts": [query], "n_results": k}
+        if where:
+            qk["where"] = where
+        try:
+            res = collection.query(**qk)
+            if res and res.get("documents") and res["documents"][0]:
+                for text, meta in zip(res["documents"][0], res["metadatas"][0]):
+                    meta = meta or {}
+                    if _is_ref_meta(deps, meta, meta.get("page")):
+                        continue
+                    hits.append({"text": str(text or ""), "source": meta.get("source", "未知文献"),
+                                 "page": meta.get("page"), "via": "dense"})
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"
+
+    seen = set()
+    for hit in hits:
+        if len(ctx["chunks"]) - ctx["_served"] >= k:
+            break
+        text, source, page = hit["text"], hit["source"], hit["page"]
+        if text in seen:
+            continue
+        seen.add(text)
+        _push_chunk(ctx, source, page, text)
+
+    # 稀疏兜底：混合检索不足 k 条时，对 query 里的英文 token / 小数 / 希腊字母做精确包含匹配
     min_len = int(cfg.get("rag_min_token_len", 4) or 4)
     tokens = re.findall(rf"[a-zA-Z]{{{min_len},}}|\d+\.\d+|β\d?|α\d?|γ\d?", query)
     tokens = list(dict.fromkeys(t.lower() for t in tokens))[:6]
-    seen = set()
-    if res and res.get("documents") and res["documents"][0]:
-        for text, meta in zip(res["documents"][0], res["metadatas"][0]):
-            if _is_ref_meta(deps, meta, meta.get("page")) or text in seen:
-                continue
-            seen.add(text)
-            _push_chunk(ctx, meta.get("source", "未知文献"), meta.get("page"), text)
     for tok in tokens:
         if len(ctx["chunks"]) - ctx["_served"] >= k:
             break
@@ -374,6 +578,7 @@ def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
         except Exception:
             continue
         for text, meta in zip(got.get("documents") or [], got.get("metadatas") or []):
+            meta = meta or {}
             if _is_ref_meta(deps, meta, meta.get("page")) or text in seen:
                 continue
             seen.add(text)
@@ -383,7 +588,9 @@ def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     new_items = ctx["chunks"][ctx["_served"]:ctx["_served"] + k]
     ctx["_served"] += len(new_items)
     out = [{"source": c["source"], "page": c["page"], "text": _snippet(c["text"], lim)} for c in new_items]
+    method = "Dense+BM25 混合检索（RRF 融合 + 词项覆盖重排）" if hybrid_on else "Dense 检索"
     return {"chunks": out, "count": len(out), "query": query,
+            "retrieval": method if not err else "Dense 检索（BM25 降级）",
             "hint": "引用片段时请使用 page 字段作为 [Page X] 来源" + (f"；query 检索异常: {err}" if err else "")}
 
 

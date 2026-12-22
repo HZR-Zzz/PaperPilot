@@ -84,6 +84,13 @@ CONFIG = {
     "rag_sparse_top_k": _int("RAG_SPARSE_TOP_K", 3),
     "rag_tokens_max": _int("RAG_TOKENS_MAX", 3),
     "rag_min_token_len": _int("RAG_MIN_TOKEN_LEN", 3),
+    # 混合检索：Dense(Chroma) + BM25 稀疏 → RRF 融合 → 词项覆盖重排
+    "hybrid_retrieval": os.getenv("HYBRID_RETRIEVAL", "1").strip().lower() not in ("0", "false", "off", "no"),
+    "hybrid_pool_k": _int("HYBRID_POOL_K", 24),      # 两路召回的候选池大小
+    "hybrid_rrf_k": _int("HYBRID_RRF_K", 60),        # RRF 平滑常数
+    "hybrid_dense_weight": _float("HYBRID_DENSE_WEIGHT", 1.0),
+    "hybrid_bm25_weight": _float("HYBRID_BM25_WEIGHT", 1.0),
+    "bm25_max_docs": _int("BM25_MAX_DOCS", 12000),   # 单次 BM25 索引最多文本块数
     "rag_refusal_keywords": _list("RAG_REFUSAL_KEYWORDS", ["抱歉", "未在文献中", "未找到", "无法回答", "无法提供"]),
     "trans_keywords_count": _int("TRANS_KEYWORDS_COUNT", 3),
 

@@ -212,6 +212,18 @@ _BATCH_PROMPT = (
     "待翻译段落：\n"
 )
 
+# 提示词保持极简：实测 glm-4-flash 在长规则列表下容易把规则当正文翻译、音译人名、丢换行，
+# 原始简短提示词的人名保留与换行保留反而最稳定（更长的“润色规则”会产生回归）。
+_SINGLE_PROMPT = "把下面这段学术论文内容翻译成简体中文，只输出译文，保留公式/引用/术语：\n\n"
+
+# OCR 失败等占位文本（如 "[扫描页 2，OCR提取失败]"）不是论文正文，不送模型翻译，原样返回，
+# 避免出现「光学字符识别提取失败」这类被翻坏的提示语。
+_PLACEHOLDER_RE = re.compile(r"^\s*\[扫描页\s*\d+[^\]]*\]\s*$")
+
+
+def _is_placeholder(text: str) -> bool:
+    return bool(_PLACEHOLDER_RE.match(text or ""))
+
 
 class _Translator:
     def __init__(self, deps: Dict[str, Any]):
@@ -386,11 +398,15 @@ class _Translator:
         return result
 
     def single(self, para: str) -> str:
-        return self._call("把下面这段学术论文内容翻译成简体中文，只输出译文，保留公式/引用/术语：\n\n" + para)
+        if _is_placeholder(para):
+            return para.strip()
+        return self._call(_SINGLE_PROMPT + para)
 
     def stream_single(self, para: str, should_stop=None) -> str:
         """单段流式翻译（逐段并发主力路径）：流式读满再返回整段；失败回退非流式。"""
-        prompt = "把下面这段学术论文内容翻译成简体中文，只输出译文，保留公式/引用/术语：\n\n" + para
+        if _is_placeholder(para):
+            return para.strip()
+        prompt = _SINGLE_PROMPT + para
         if self.client is not None and self.model:
             buf = ""
             stream = None
@@ -578,7 +594,22 @@ def build_ops_router(deps: Dict[str, Any]) -> APIRouter:
             chunks = all_pages.get(p)
             if chunks:
                 pages.append({"page": p, "text": "\n".join(chunks)})
-        return {"doc": req.doc, "page_numbers": nums, "pages": pages}
+        toc: List[Dict[str, Any]] = []
+        loader = deps.get("load_registry")
+        if callable(loader):
+            try:
+                info = (loader() or {}).get(req.doc) or {}
+                raw_toc = info.get("toc") or []
+                toc = [
+                    {"level": int(t.get("level", 1) or 1),
+                     "title": str(t.get("title", "")).strip(),
+                     "page": int(t.get("page", 0) or 0)}
+                    for t in raw_toc
+                    if isinstance(t, dict) and str(t.get("title", "")).strip() and int(t.get("page", 0) or 0) > 0
+                ]
+            except Exception:
+                toc = []
+        return {"doc": req.doc, "page_numbers": nums, "pages": pages, "toc": toc}
 
     @router.post("/translate_stream")
     async def translate_stream(req: TranslateStreamReq):
