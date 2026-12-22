@@ -248,3 +248,70 @@ export async function downloadArxiv(
   if (!res.ok) throw new Error(`下载失败：${await errText(res)}`);
   return (await res.json()) as { status?: string; filename?: string; message?: string; error?: string };
 }
+
+/* ------------------------------------------------------------------ */
+/* 科研工具：对比 / 综述 / 未来方向 / 去重与差异                        */
+/* ------------------------------------------------------------------ */
+export async function compareDocs(docNames: string[], aspect = ""): Promise<string> {
+  const data = await postJson<{ compare?: string; docs?: string[]; error?: string }>("/compare", {
+    doc_names: docNames,
+    aspect,
+  });
+  if (data.error) throw new Error(data.error);
+  return String(data.compare || "");
+}
+
+export async function generateReview(topic: string): Promise<string> {
+  const data = await postJson<{ review?: string; error?: string }>("/generate_review", { topic });
+  if (data.error) throw new Error(data.error);
+  return String(data.review || "");
+}
+
+export async function extractFutureWork(docFilter: string, docFilters: string[]): Promise<string> {
+  const data = await postJson<{ future_work?: string; error?: string }>("/future_work", {
+    doc_filter: docFilter,
+    doc_filters: docFilters,
+  });
+  if (data.error) throw new Error(data.error);
+  return String(data.future_work || "");
+}
+
+export async function parseOnly(file: File): Promise<string> {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await fetch(`${API_BASE}/parse_only`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`解析失败：${await errText(res)}`);
+  const data = (await res.json()) as { status?: string; text?: string; message?: string };
+  if (data.status !== "success" || !data.text) throw new Error(data.message || "解析失败");
+  return String(data.text);
+}
+
+export interface DedupResult {
+  similarity?: number;
+  is_duplicate?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export async function checkDedup(text1: string, text2: string): Promise<DedupResult> {
+  const fd = new FormData();
+  fd.append("text1", text1);
+  fd.append("text2", text2);
+  const res = await fetch(`${API_BASE}/dedup`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`查重失败：${await errText(res)}`);
+  const data = (await res.json()) as DedupResult;
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+export async function diffDocs(
+  textOld: string,
+  textNew: string
+): Promise<{ diff_summary?: string; error?: string }> {
+  const fd = new FormData();
+  fd.append("text_old", textOld);
+  fd.append("text_new", textNew);
+  const res = await fetch(`${API_BASE}/diff`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`差异分析失败：${await errText(res)}`);
+  return (await res.json()) as { diff_summary?: string; error?: string };
+}

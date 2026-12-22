@@ -67,10 +67,10 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
       style={{
         marginBottom: "0.5rem",
         borderRadius: "0.6rem",
-        border: "1px solid #24324a",
-        background: "linear-gradient(180deg, rgba(15,23,42,0.95), rgba(2,6,23,0.9))",
+        border: "1px solid #e6eaf2",
+        background: "#fafbfe",
         fontSize: "0.78rem",
-        color: "#94a3b8",
+        color: "#5c6675",
         overflow: "hidden",
       }}
     >
@@ -78,30 +78,30 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
       <div
         style={{
           display: "flex", alignItems: "center", gap: "0.45rem",
-          padding: "0.5rem 0.7rem", borderBottom: "1px solid #1e293b",
-          color: "#fbbf24", fontWeight: 700,
+          padding: "0.5rem 0.7rem", borderBottom: "1px solid #e6eaf2",
+          color: "#b45309", fontWeight: 700,
         }}
       >
         <span
           style={{
             display: "inline-block", width: 8, height: 8, borderRadius: "50%",
-            background: finished ? (hasFailCritic ? "#f59e0b" : "#22c55e") : "#38bdf8",
-            boxShadow: finished ? "none" : "0 0 6px #38bdf8",
+            background: finished ? (hasFailCritic ? "#d97706" : "#16a34a") : "#2f54eb",
+            boxShadow: finished ? "none" : "0 0 6px rgba(77,107,254,.55)",
           }}
         />
         <span>Agent 思考链</span>
-        <span style={{ color: "#64748b", fontWeight: 400, marginLeft: "0.2rem" }}>{summary}</span>
+        <span style={{ color: "#8a93a3", fontWeight: 400, marginLeft: "0.2rem" }}>{summary}</span>
       </div>
 
       <div style={{ padding: "0.55rem 0.7rem", maxHeight: 260, overflowY: "auto" }}>
         {/* 计划 */}
         {view.plan.steps.length > 0 && (
-          <div style={{ marginBottom: "0.45rem", color: "#7dd3fc" }}>
+          <div style={{ marginBottom: "0.45rem", color: "#0369a1" }}>
             <div style={{ fontWeight: 600, marginBottom: 2 }}>Planner · 任务拆解</div>
             {view.plan.steps.map((s, i) => (
               <div key={s.id + i} style={{ lineHeight: 1.55 }}>
-                {i + 1}. <b style={{ color: "#bae6fd" }}>{TOOL_LABEL[s.tool] || s.tool}</b>
-                {s.why ? <span style={{ color: "#64748b" }}> —— {s.why}</span> : null}
+                {i + 1}. <b style={{ color: "#075985" }}>{TOOL_LABEL[s.tool] || s.tool}</b>
+                {s.why ? <span style={{ color: "#8a93a3" }}> —— {s.why}</span> : null}
               </div>
             ))}
           </div>
@@ -110,12 +110,12 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
         {/* 工具执行 */}
         {view.order.length > 0 && (
           <div style={{ marginBottom: "0.45rem" }}>
-            <div style={{ color: "#a5b4fc", fontWeight: 600, marginBottom: 2 }}>Executor · 工具调用</div>
+            <div style={{ color: "#4f46e5", fontWeight: 600, marginBottom: 2 }}>Executor · 工具调用</div>
             {view.order.map((id) => {
               const s = view.steps.get(id)!;
               const open = openId === id || (defaultOpen && openId === null);
               const icon = s.status === "running" ? "◌" : s.status === "ok" ? "✓" : "✗";
-              const color = s.status === "running" ? "#38bdf8" : s.status === "ok" ? "#4ade80" : "#f87171";
+              const color = s.status === "running" ? "#2f54eb" : s.status === "ok" ? "#16a34a" : "#e5484d";
               return (
                 <div key={id} style={{ marginBottom: 3 }}>
                   <div
@@ -124,17 +124,17 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
                     title="点击展开/收起参数与结果"
                   >
                     <span style={{ color, width: 12 }}>{icon}</span>
-                    <span style={{ color: "#cbd5e1" }}>{TOOL_LABEL[s.tool] || s.tool}</span>
-                    <span style={{ color: "#475569" }}>({s.tool})</span>
-                    {typeof s.ms === "number" && <span style={{ color: "#475569" }}>{s.ms}ms</span>}
-                    <span style={{ color: "#334155" }}>{open ? "▾" : "▸"}</span>
+                    <span style={{ color: "#1f2329" }}>{TOOL_LABEL[s.tool] || s.tool}</span>
+                    <span style={{ color: "#8a93a3" }}>({s.tool})</span>
+                    {typeof s.ms === "number" && <span style={{ color: "#8a93a3" }}>{s.ms}ms</span>}
+                    <span style={{ color: "#94a3b8" }}>{open ? "▾" : "▸"}</span>
                   </div>
                   {open && (
                     <div
                       style={{
                         margin: "2px 0 4px 1.05rem", padding: "0.35rem 0.5rem", borderRadius: 6,
-                        background: "rgba(15,23,42,0.9)", border: "1px solid #1e293b",
-                        whiteSpace: "pre-wrap", wordBreak: "break-all", fontSize: "0.72rem", color: "#94a3b8",
+                        background: "#ffffff", border: "1px solid #e6eaf2",
+                        whiteSpace: "pre-wrap", wordBreak: "break-all", fontSize: "0.72rem", color: "#5c6675",
                       }}
                     >
                       <div>参数：{JSON.stringify(s.args)}</div>
@@ -153,9 +153,9 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
             key={i}
             style={{
               marginBottom: "0.35rem", padding: "0.3rem 0.5rem", borderRadius: 6,
-              background: c.pass ? "rgba(34,197,94,0.08)" : "rgba(245,158,11,0.1)",
-              border: `1px solid ${c.pass ? "rgba(34,197,94,0.35)" : "rgba(245,158,11,0.35)"}`,
-              color: c.pass ? "#86efac" : "#fcd34d", lineHeight: 1.55,
+              background: c.pass ? "#ecfdf5" : "#fffbeb",
+              border: `1px solid ${c.pass ? "#a7f3d0" : "#fde68a"}`,
+              color: c.pass ? "#047857" : "#b45309", lineHeight: 1.55,
             }}
           >
             <b>Critic · {c.pass ? "自检通过：引用页码均可在原文定位" : `发现问题 ${c.issues.length} 处，触发自动修订`}</b>
@@ -165,12 +165,12 @@ export default function AgentStepsCard({ events, defaultOpen = false }: Props) {
 
         {/* 错误 */}
         {view.errors.map((m, i) => (
-          <div key={i} style={{ color: "#fca5a5", marginBottom: "0.25rem" }}>⚠ {m}</div>
+          <div key={i} style={{ color: "#dc2626", marginBottom: "0.25rem" }}>⚠ {m}</div>
         ))}
 
         {/* 阶段提示（仅保留最后一个仍在运行的 stage，避免刷屏） */}
         {view.stages.length > 0 && !finished && (
-          <div style={{ color: "#475569", marginTop: 2 }}>{view.stages[view.stages.length - 1].text}</div>
+          <div style={{ color: "#8a93a3", marginTop: 2 }}>{view.stages[view.stages.length - 1].text}</div>
         )}
       </div>
     </div>

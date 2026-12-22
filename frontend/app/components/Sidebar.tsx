@@ -73,7 +73,7 @@ export default function Sidebar(p: Props) {
       <div className="pp-side-scroll">
         <div className="pp-section">会话</div>
         {p.conversations.length === 0 && (
-          <div style={{ color: "#475569", fontSize: 12, padding: "4px 9px 8px" }}>
+          <div style={{ color: "#8a93a3", fontSize: 12, padding: "4px 9px 8px" }}>
             还没有会话，直接在下方输入问题开始
           </div>
         )}
@@ -90,10 +90,10 @@ export default function Sidebar(p: Props) {
 
         <div className="pp-section">
           <span>文献库</span>
-          <span style={{ color: "#475569" }}>{p.docs.length} 篇</span>
+          <span style={{ color: "#8a93a3" }}>{p.docs.length} 篇</span>
         </div>
         {p.docs.length === 0 && (
-          <div style={{ color: "#475569", fontSize: 12, padding: "4px 9px 8px" }}>
+          <div style={{ color: "#8a93a3", fontSize: 12, padding: "4px 9px 8px" }}>
             暂无文献，点下方上传 PDF
           </div>
         )}

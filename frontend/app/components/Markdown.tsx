@@ -19,9 +19,12 @@ interface Props {
 }
 
 export default function Markdown({ text, onPage }: Props) {
-  // 把 [Page 7] 规范成站内链接 page://7，由 a 渲染器接管成 chip
+  // 把 [Page 7] 规范成站内锚点链接，由 a 渲染器接管成可点击 chip。
+  // 注意：不能用自定义协议（如 page://7）——react-markdown 默认 urlTransform 会把未知协议清空，
+  // 导致 href 变成空字符串、退化成普通 <a target="_blank" href="#">，点击只会新开空白页而不是跳页。
+  const PAGE_HREF_PREFIX = "#pp-page-";
   const src = (text || "")
-    .replace(/\[\s*Page\s*(\d+)\s*\]/gi, (_m, p) => `[Page ${p}](page://${p})`)
+    .replace(/\[\s*Page\s*(\d+)\s*\]/gi, (_m, p) => `[Page ${p}](${PAGE_HREF_PREFIX}${p})`)
     .replace(/\u0000/g, "");
 
   return (
@@ -31,8 +34,14 @@ export default function Markdown({ text, onPage }: Props) {
         rehypePlugins={[rehypeKatex]}
         components={{
           a: ({ href, children }) => {
-            if (href && href.startsWith("page://")) {
-              const p = Number(href.slice("page://".length));
+            const h = href || "";
+            const pageStr = h.startsWith(PAGE_HREF_PREFIX)
+              ? h.slice(PAGE_HREF_PREFIX.length)
+              : h.startsWith("page://")
+              ? h.slice("page://".length)
+              : null;
+            if (pageStr !== null) {
+              const p = Number(pageStr);
               return (
                 <button
                   type="button"
@@ -48,7 +57,7 @@ export default function Markdown({ text, onPage }: Props) {
               );
             }
             return (
-              <a href={href || "#"} target="_blank" rel="noreferrer noopener">
+              <a href={h || "#"} target="_blank" rel="noreferrer noopener">
                 {children}
               </a>
             );

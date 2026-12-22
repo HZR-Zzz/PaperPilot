@@ -22,8 +22,9 @@ import {
 import { UI } from "../uiConstants";
 import type { FrameworkPayload } from "./useAgentStream";
 import Markdown from "./Markdown";
+import ToolsPane from "./ToolsPane";
 
-export type CanvasTab = "read" | "graph" | "framework" | "chart";
+export type CanvasTab = "read" | "graph" | "framework" | "chart" | "tools";
 
 /** References / Bibliography 标题识别（适配按页返回的文本：标题可能位于页首） */
 const REF_HEAD_RE = /(?:^|\n)\s*(?:References|Bibliography|参考文献)\s*(?:\r?\n|$)/i;
@@ -96,6 +97,7 @@ export default function CanvasPane(p: Props) {
   const [chartErr, setChartErr] = useState("");
   const [chartName, setChartName] = useState("");
   const [chartRes, setChartRes] = useState<CsvChartResult | null>(null);
+  const [tikzCopied, setTikzCopied] = useState(false);
   const curText = textByPage[cur];
 
   const noteRefStart = useCallback((list: { page: number; text: string }[]) => {
@@ -316,12 +318,12 @@ export default function CanvasPane(p: Props) {
           value: Number(n.value) || 0,
           symbolSize: Math.max(10, Math.min(46, Number(n.symbolSize) || 12)),
           itemStyle: {
-            color: n.role === "pillar" ? "#fbbf24" : n.role === "user_paper" ? "#4f8cff" : "#64748b",
+            color: n.role === "pillar" ? "#f59e0b" : n.role === "user_paper" ? "#4d6bfe" : "#94a3b8",
           },
           label: {
             show: true,
             position: "right",
-            color: "#cbd5e1",
+            color: "#3f4a5c",
             fontSize: 10,
             formatter: (x: any) => {
               const s = String(x.name);
@@ -334,9 +336,9 @@ export default function CanvasPane(p: Props) {
           backgroundColor: "transparent",
           tooltip: {
             trigger: "item",
-            backgroundColor: "#111a2c",
-            borderColor: "#263553",
-            textStyle: { color: "#e5e7eb", fontSize: 12 },
+            backgroundColor: "#ffffff",
+            borderColor: "#e6eaf2",
+            textStyle: { color: "#1f2329", fontSize: 12 },
           },
           series: [
             {
@@ -345,8 +347,8 @@ export default function CanvasPane(p: Props) {
               roam: true,
               draggable: true,
               force: { repulsion: 190, edgeLength: [50, 120], gravity: 0.08 },
-              lineStyle: { color: "#3b4f75", opacity: 0.45, curveness: 0.12, width: 1 },
-              emphasis: { focus: "adjacency", lineStyle: { width: 2, color: "#7aa2ff" } },
+              lineStyle: { color: "#c3cde0", opacity: 0.55, curveness: 0.12, width: 1 },
+              emphasis: { focus: "adjacency", lineStyle: { width: 2, color: "#4d6bfe" } },
               data: nodes,
               links,
             },
@@ -657,6 +659,9 @@ export default function CanvasPane(p: Props) {
         <button className={`pp-tab${tab === "chart" ? " on" : ""}`} onClick={() => p.onTab("chart")}>
           📊 图表
         </button>
+        <button className={`pp-tab${tab === "tools" ? " on" : ""}`} onClick={() => p.onTab("tools")}>
+          🧰 工具
+        </button>
         <span style={{ flex: 1 }} />
         <button className="pp-icon-btn" title="收起面板" onClick={p.onClose}>
           ✕
@@ -676,7 +681,7 @@ export default function CanvasPane(p: Props) {
                 <button className="pp-mini-btn" disabled={curIdx <= 0} onClick={() => goPage(-1)}>
                   ‹
                 </button>
-                <span style={{ fontSize: 12.5, color: "#cbd5e1" }}>
+                <span style={{ fontSize: 12.5, color: "#3f4a5c" }}>
                   第 {cur} 页{pageNums.length ? ` / 共 ${pageNums.length} 页` : ""}
                 </span>
                 <button
@@ -702,7 +707,7 @@ export default function CanvasPane(p: Props) {
               </div>
 
               {msg && (
-                <div style={{ color: "#fca5a5", fontSize: 12, padding: "8px 14px 0" }}>⚠ {msg}</div>
+                <div style={{ color: "#dc2626", fontSize: 12, padding: "8px 14px 0" }}>⚠ {msg}</div>
               )}
 
               <div className="pp-reader" onMouseUp={handleMouseUp}>
@@ -717,7 +722,7 @@ export default function CanvasPane(p: Props) {
                     className={`pp-paper${flash && flash.page === cur ? " pp-flash" : ""}`}
                   >
                     {curText === undefined ? (
-                      <span style={{ color: "#475569" }}>加载中…</span>
+                      <span style={{ color: "#8a93a3" }}>加载中…</span>
                     ) : (
                       tokens.map((tk, i) => {
                         if (tk.cite === null) {
@@ -773,19 +778,19 @@ export default function CanvasPane(p: Props) {
         {tab === "graph" && (
           <>
             <div className="pp-reader-bar">
-              <span style={{ fontSize: 12.5, color: "#cbd5e1" }}>
+              <span style={{ fontSize: 12.5, color: "#3f4a5c" }}>
                 🕸 引用图谱 {docs.length ? `· ${docs.length} 篇文献` : doc ? `· ${doc}` : ""}
               </span>
               <span className="sp" />
               {graphBusy && <span className="pp-spin" />}
             </div>
             {graphMsg && (
-              <div style={{ color: "#fcd34d", fontSize: 12, padding: "8px 14px 0" }}>{graphMsg}</div>
+              <div style={{ color: "#b45309", fontSize: 12, padding: "8px 14px 0" }}>{graphMsg}</div>
             )}
             {graph && (graph.nodes || []).length > 0 ? (
               <div className="pp-graph-wrap">
                 <div className="pp-graph-box" ref={chartRef} style={{ width: "100%", height: 420 }} />
-                <div style={{ padding: "4px 14px 12px", color: "#64748b", fontSize: 11.5 }}>
+                <div style={{ padding: "4px 14px 12px", color: "#8a93a3", fontSize: 11.5 }}>
                   节点大小 = PageRank 分数 · 🟡 基石论文（pillar）· 🔵 当前文献 · ⚪ 被引文献 · 可拖拽 / 滚轮缩放
                 </div>
               </div>
@@ -843,7 +848,24 @@ export default function CanvasPane(p: Props) {
 
               {framework.tikz && (
                 <>
-                  <h4>TIKZ 源码（可复制到 LaTeX）</h4>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "16px 0 6px" }}>
+                    <h4 style={{ margin: 0 }}>TIKZ 源码（可复制到 LaTeX）</h4>
+                    <button
+                      className="pp-mini-btn"
+                      onClick={() => {
+                        const text = String(framework.tikz || "");
+                        const done = () => {
+                          setTikzCopied(true);
+                          setTimeout(() => setTikzCopied(false), 1500);
+                        };
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard.writeText(text).then(done).catch(() => {});
+                        }
+                      }}
+                    >
+                      {tikzCopied ? "已复制" : "复制"}
+                    </button>
+                  </div>
                   <pre className="pp-codeblock">{String(framework.tikz)}</pre>
                 </>
               )}
@@ -912,6 +934,9 @@ export default function CanvasPane(p: Props) {
             )}
           </div>
         )}
+
+        {/* ---------------- 科研工具：对比 / 综述 / 未来方向 / 去重与差异 ---------------- */}
+        {tab === "tools" && <ToolsPane doc={doc} docs={docs} />}
       </div>
 
       {popup.visible && (

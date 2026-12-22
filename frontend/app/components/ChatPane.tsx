@@ -186,7 +186,7 @@ export default function ChatPane(p: Props) {
             )}
 
             {p.error && (
-              <div style={{ color: "#fca5a5", fontSize: 13, marginBottom: 14 }}>⚠ {p.error}</div>
+              <div style={{ color: "#dc2626", fontSize: 13, marginBottom: 14 }}>⚠ {p.error}</div>
             )}
           </div>
         )}
