@@ -24,6 +24,7 @@ interface Props {
   onPickDoc: (name: string) => void;        // 打开该文献（右侧阅读 canvas）
   onToggleSelect: (name: string) => void;   // 勾选 / 取消（多文献对比）
   onDeleteDoc: (name: string) => void;
+  onRenameDoc: (oldName: string, newName: string) => void;
   onUploadFiles: (files: File[]) => void;
   uploading: boolean;
 
@@ -31,6 +32,8 @@ interface Props {
   activeConv: string;
   onNewConv: () => void;
   onPickConv: (id: string) => void;
+  onDeleteConv: (id: string) => void;
+  onClearConvs: () => void;
 }
 
 export default function Sidebar(p: Props) {
@@ -71,7 +74,14 @@ export default function Sidebar(p: Props) {
       <button className="pp-new-btn" onClick={p.onNewConv}>＋ 新建对话</button>
 
       <div className="pp-side-scroll">
-        <div className="pp-section">会话</div>
+        <div className="pp-section">
+          <span>会话</span>
+          {p.conversations.length > 0 && (
+            <span className="pp-section-act" title="清空全部会话" onClick={p.onClearConvs}>
+              清空
+            </span>
+          )}
+        </div>
         {p.conversations.length === 0 && (
           <div style={{ color: "#8a93a3", fontSize: 12, padding: "4px 9px 8px" }}>
             还没有会话，直接在下方输入问题开始
@@ -84,7 +94,17 @@ export default function Sidebar(p: Props) {
             title={c.title}
             onClick={() => p.onPickConv(c.id)}
           >
-            {c.title || "新对话"}
+            <span className="pp-conv-title">{c.title || "新对话"}</span>
+            <button
+              className="pp-conv-del"
+              title="删除该会话（不可恢复）"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (window.confirm(`删除会话「${c.title || "新对话"}」？（不可恢复）`)) p.onDeleteConv(c.id);
+              }}
+            >
+              ×
+            </button>
           </div>
         ))}
 
@@ -108,6 +128,17 @@ export default function Sidebar(p: Props) {
             <span className="pp-doc-name" title={`${d.name} · ${d.chunks} 块`} onClick={() => p.onPickDoc(d.name)}>
               {d.name}
             </span>
+            <button
+              className="pp-doc-edit"
+              title="重命名该文献"
+              onClick={(e) => {
+                e.stopPropagation();
+                const nn = window.prompt("重命名文献（可去掉 .pdf 后缀）", d.name);
+                if (nn && nn.trim() && nn.trim() !== d.name) p.onRenameDoc(d.name, nn.trim());
+              }}
+            >
+              ✎
+            </button>
             <button
               className="pp-doc-del"
               title="从库里删除该文献"

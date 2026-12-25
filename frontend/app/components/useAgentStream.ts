@@ -88,7 +88,7 @@ export function useAgentStream(opts: UseAgentStreamOptions) {
   }, []);
 
   const ask = useCallback(
-    async (message: string, docFilters: string[] = [], convId?: string): Promise<AgentAskResult | null> => {
+    async (message: string, docFilters: string[] = [], convId?: string, bucket: string = ""): Promise<AgentAskResult | null> => {
       const text = (message || "").trim();
       if (!text || running) return null;
 
@@ -115,6 +115,7 @@ export function useAgentStream(opts: UseAgentStreamOptions) {
             doc_filter: docs[0] || "",
             doc_filters: docs,
             conversation_id: conv,
+            bucket,
           }),
           signal: ctrl.signal,
         });

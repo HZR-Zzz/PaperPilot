@@ -38,6 +38,13 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from doc_struct import (
+    infer_toc_from_pages,
+    merge_structure,
+    parse_reference_entries,
+    text_structure_from_pages,
+)
+
 DEFAULTS = {
     "translate_batch_size": 4,          # 旧批量模式备用；当前逐段并发模式不使用
     "translate_concurrency": 8,         # 页内并发翻译段数（环境变量 TRANSLATE_CONCURRENCY 可覆盖）
@@ -595,6 +602,8 @@ def build_ops_router(deps: Dict[str, Any]) -> APIRouter:
             if chunks:
                 pages.append({"page": p, "text": "\n".join(chunks)})
         toc: List[Dict[str, Any]] = []
+        meta: Dict[str, Any] = {}
+        pdf_struct: Dict[str, Any] = {}
         loader = deps.get("load_registry")
         if callable(loader):
             try:
@@ -607,9 +616,57 @@ def build_ops_router(deps: Dict[str, Any]) -> APIRouter:
                     for t in raw_toc
                     if isinstance(t, dict) and str(t.get("title", "")).strip() and int(t.get("page", 0) or 0) > 0
                 ]
+                if isinstance(info.get("meta"), dict):
+                    meta = dict(info["meta"])
+                if isinstance(info.get("structure"), dict):
+                    pdf_struct = info["structure"]
             except Exception:
                 toc = []
-        return {"doc": req.doc, "page_numbers": nums, "pages": pages, "toc": toc}
+        # 老文献 meta 里没存 refs 列表时，从 Chroma 的参考文献块元数据里取（v1/v7 已有）
+        if not meta.get("refs"):
+            try:
+                cfg = deps.get("cfg") or {}
+                ref_type = cfg.get("references_meta_type", "references")
+                ref_key = cfg.get("references_meta_refs_key", "refs")
+                ref_page = str(cfg.get("reference_page_sentinel", 999))
+                res_ref = deps["collection"].get(where={"source": req.doc})
+                for m in (res_ref.get("metadatas") or []):
+                    m = m or {}
+                    if m.get("type") == ref_type or str(m.get("page")) == ref_page:
+                        raw_refs = m.get(ref_key)
+                        if isinstance(raw_refs, str):
+                            try:
+                                raw_refs = json.loads(raw_refs)
+                            except Exception:
+                                raw_refs = []
+                        if isinstance(raw_refs, list) and raw_refs:
+                            meta = dict(meta)
+                            meta["refs"] = [str(x)[:200] for x in raw_refs][:20]
+                            meta["refs_count"] = len(meta["refs"])
+                        break
+            except Exception as e:
+                print(f"⚠️ 读取参考文献列表失败: {e}")
+        # 老文献（入库时未存结构化信息）也能拿到基于文本块的公式/图表题注/参考文献/附录信号
+        text_struct = await asyncio.to_thread(text_structure_from_pages, all_pages)
+        structure = merge_structure(pdf_struct, text_struct)
+        if not structure.get("reference_entries") and int(structure.get("references_start_page") or 0) > 0:
+            # 老文献未落盘逐条参考文献时，按当前页文本即时抽取（不写库）
+            try:
+                entries = await asyncio.to_thread(
+                    parse_reference_entries, all_pages, int(structure["references_start_page"])
+                )
+                if entries:
+                    structure["reference_entries"] = entries
+                    structure["references_count"] = len(entries)
+            except Exception as e:
+                print(f"⚠️ 逐条抽取参考文献失败: {e}")
+        if not toc:
+            # 无 PDF 书签时按编号/章节名启发式推断一~三级标题树
+            toc = await asyncio.to_thread(infer_toc_from_pages, all_pages)
+        return {
+            "doc": req.doc, "page_numbers": nums, "pages": pages,
+            "toc": toc, "meta": meta, "structure": structure,
+        }
 
     @router.post("/translate_stream")
     async def translate_stream(req: TranslateStreamReq):

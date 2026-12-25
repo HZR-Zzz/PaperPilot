@@ -7,6 +7,8 @@ import json
 import base64
 import io
 import math
+import shutil
+import hashlib
 import asyncio
 import difflib
 import time
@@ -23,7 +25,7 @@ import requests
 import xml.etree.ElementTree as ET
 from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse, Response
 from pydantic import BaseModel
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -37,6 +39,16 @@ from config import (
     CONFIG, recent_cutoff_date, format_page_label, format_page_marker,
     format_chunk_id, format_rag_context, is_reference_page,
     is_reference_type, wrap_citation_anchors, clean_ref_name,
+)
+from doc_struct import (
+    StructureScanner,
+    infer_toc_from_pages,
+    is_figure_caption_line,
+    is_formula_line,
+    is_same_paper,
+    is_table_caption_line,
+    parse_reference_entries,
+    text_structure_from_pages,
 )
 
 matplotlib.use('Agg')
@@ -112,6 +124,59 @@ def _save_registry(data: dict):
         print(f"⚠️ 保存登记表失败: {e}")
 
 
+def _asset_dir(doc_name: str) -> str:
+    """某篇文献的图表页预览图目录（按文件名哈希，避免路径穿越/非法字符）。"""
+    h = hashlib.sha1((doc_name or "").encode("utf-8")).hexdigest()[:16]
+    return os.path.join(CONFIG["doc_asset_dir"], h)
+
+
+def _render_page_assets(pdf_doc, doc_name: str, pages: List[int]) -> List[int]:
+    """把图表所在页渲染成 PNG，供前端「文献解析」卡片展示原图（无框线图/矢量图也能看到）。"""
+    out_dir = _asset_dir(doc_name)
+    saved: List[int] = []
+    try:
+        if os.path.isdir(out_dir):
+            shutil.rmtree(out_dir, ignore_errors=True)
+        pages = [int(x) for x in sorted(set(pages or [])) if 1 <= int(x) <= len(pdf_doc)]
+        limit = max(1, int(CONFIG.get("structure_max_assets", 12)))
+        pages = pages[:limit]
+        if not pages:
+            return []
+        os.makedirs(out_dir, exist_ok=True)
+        dpi = int(CONFIG.get("asset_render_dpi", 110))
+        for pg in pages:
+            try:
+                pix = pdf_doc[pg - 1].get_pixmap(dpi=dpi)
+                pix.save(os.path.join(out_dir, f"p{pg}.png"))
+                saved.append(pg)
+            except Exception as e:
+                print(f"⚠️ 渲染第 {pg} 页预览图失败: {e}")
+    except Exception as e:
+        print(f"⚠️ 生成预览图目录失败: {e}")
+    return saved
+
+
+def _delete_doc_entry(filename: str):
+    """删除一篇文献的全部数据：向量块 + 登记表条目 + 图表预览图。"""
+    try:
+        collection.delete(where={"source": filename})
+    except Exception as e:
+        print(f"⚠️ 删除向量块失败: {e}")
+    try:
+        registry = _load_registry()
+        if filename in registry:
+            registry.pop(filename, None)
+            _save_registry(registry)
+    except Exception as e:
+        print(f"⚠️ 删除登记表条目失败: {e}")
+    try:
+        ad = _asset_dir(filename)
+        if os.path.isdir(ad):
+            shutil.rmtree(ad, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def _extract_pdf_toc(contents: bytes) -> list:
     try:
         doc = fitz.open(stream=contents, filetype="pdf")
@@ -124,6 +189,51 @@ def _extract_pdf_toc(contents: bytes) -> list:
     except Exception as e:
         print(f"⚠️ 抽取 TOC 失败: {e}")
         return []
+
+
+def _pages_map_from_full_text(full_text: str) -> dict:
+    """把带《第 N 页》：标签的全文还原成 {页: [文本]}，供无书签（扫描件）推断标题树。"""
+    out: dict = {}
+    pat = re.compile(r"《第 (\d+) 页》[：:](.*?)(?=《第 \d+ 页》[：:]|\Z)", re.S)
+    for m in pat.finditer(full_text or ""):
+        out.setdefault(int(m.group(1)), []).append(m.group(2))
+    return out
+
+
+def _pages_map_from_collection(doc: str) -> dict:
+    """从向量库按页重组 {页: [块文本]}（跳过后台写入的参考文献摘要块）。"""
+    out: dict = {}
+    ref_type = CONFIG["references_meta_type"]
+    ref_page = str(CONFIG["reference_page_sentinel"])
+    try:
+        res = collection.get(where={"source": doc}, include=["documents", "metadatas"])
+    except Exception as e:
+        print(f"⚠️ 读取向量块失败: {e}")
+        return out
+    for t, m in zip(res.get("documents") or [], res.get("metadatas") or []):
+        m = m or {}
+        if m.get("type") == ref_type or str(m.get("page")) == ref_page:
+            continue
+        try:
+            pg = int(float(m.get("page")))
+        except (TypeError, ValueError):
+            continue
+        out.setdefault(pg, []).append(str(t or ""))
+    return out
+
+
+def _fill_reference_entries(structure: dict, pages_map: dict) -> None:
+    """按参考文献起始页逐条抽取参考文献，写入 structure.reference_entries（序号/文本/页码）。"""
+    try:
+        start = int((structure or {}).get("references_start_page") or 0)
+        if start <= 0 or not pages_map:
+            return
+        entries = parse_reference_entries(pages_map, start)
+        if entries:
+            structure["reference_entries"] = entries
+            structure["references_count"] = len(entries)
+    except Exception as e:
+        print(f"⚠️ 参考文献逐条抽取失败: {e}")
 
 
 def _preview_pdf_text(contents: bytes) -> str:
@@ -140,6 +250,75 @@ def _preview_pdf_text(contents: bytes) -> str:
         return ""
 
 
+# ===== 语义去重：embedding 余弦 + 扫描件首页 OCR 预览 =====
+_EMB_CACHE: dict = {}
+
+
+def _embed_text(text: str):
+    """用 Chroma 现成的 embedding 模型把文本编码成向量（带内存缓存）。失败返回 None。"""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    key = hashlib.sha1(t[:6000].encode("utf-8", "ignore")).hexdigest()
+    hit = _EMB_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        ef = collection._embedding_function
+        vec = ef([t[:6000]])[0]
+        _EMB_CACHE[key] = vec
+        if len(_EMB_CACHE) > 200:
+            _EMB_CACHE.pop(next(iter(_EMB_CACHE)))
+        return vec
+    except Exception as e:
+        print(f"⚠️ embedding 计算失败，退回字面相似度: {e}")
+        return None
+
+
+def _semantic_sim_pct(a: str, b: str) -> float:
+    """两段文本的语义相似度（embedding 余弦，0~100）；不可用时返回 0。"""
+    va, vb = _embed_text(a), _embed_text(b)
+    if va is None or vb is None:
+        return 0.0
+    try:
+        dot = sum(float(x) * float(y) for x, y in zip(va, vb))
+        na = math.sqrt(sum(float(x) * float(x) for x in va))
+        nb = math.sqrt(sum(float(y) * float(y) for y in vb))
+        if na <= 0 or nb <= 0:
+            return 0.0
+        cos = max(0.0, min(1.0, dot / (na * nb)))
+        return round(cos * 100, 1)
+    except Exception:
+        return 0.0
+
+
+def _ocr_preview_text(contents: bytes) -> str:
+    """扫描件 PDF 无文本层时，OCR 首页作为查重/语义比对文本（仅扫描件才走这条路）。"""
+    try:
+        d = fitz.open(stream=contents, filetype="pdf")
+        try:
+            if len(d) == 0:
+                return ""
+            pix = d[0].get_pixmap(dpi=110)
+            res, _ = ocr_engine(pix.tobytes("png"))
+            return _ocr_result_to_text(res) if res else ""
+        finally:
+            d.close()
+    except Exception as e:
+        print(f"⚠️ 扫描件首页 OCR 查重预览失败: {e}")
+        return ""
+
+
+def _preview_for_dedup(contents: bytes) -> str:
+    """上传查重用的正文预览：文本层 PDF 直接取前几页文本；扫描件用首页 OCR 文本兜底。"""
+    preview = _preview_pdf_text(contents)
+    if len((preview or "").strip()) < 200:
+        ocr_preview = _ocr_preview_text(contents)
+        if ocr_preview.strip():
+            return ocr_preview[:CONFIG["dedup_preview_chars"]]
+    return preview
+
+
 # 版本号智能提示
 def _build_version_hint(existing_name: str, new_name: str) -> str:
     """基于文件名中的 vN 版本号，生成智能建议（避免误匹配 conv2 等词）"""
@@ -153,6 +332,63 @@ def _build_version_hint(existing_name: str, new_name: str) -> str:
     if ov < nv:
         return f"当前 v{nv} 比库中 v{ov} 更新，建议覆盖旧版"
     return f"两版版本号相同（v{ov}），建议对比后决定"
+
+
+def _dup_score(preview: str, old_preview: str, existing_name: str, new_name: str):
+    """判断新上传文件与库中某篇是否构成重复/同源；命中返回综合相似度(0~100)，否则 None。
+
+    - 同一论文的不同版本（同 arXiv 编号，或去掉 vN 后文件名主体相同）：按同源标识直接判重，
+      不看文本相似度（扫描版、换排版也能拦住）；相似度仅作参考信息返回；
+    - 普通文献（文件名看不出关系）：字面相似度达到 dedup_threshold（默认 75%）
+      或语义相似度（embedding 余弦）达到 dedup_embed_threshold（默认 85%）即判重；
+    - 扫描件无文本层：上传时用首页 OCR 文本参与语义比对，避免改名后漏判。
+    """
+    same = is_same_paper(existing_name, new_name)
+    text_sim = 0.0
+    if (preview or "").strip() and (old_preview or "").strip():
+        text_sim = round(difflib.SequenceMatcher(None, preview, old_preview).ratio() * 100, 1)
+    sem_sim = 0.0
+    if (preview or "").strip() and (old_preview or "").strip():
+        sem_sim = _semantic_sim_pct(preview, old_preview)
+    sim = max(text_sim, sem_sim)
+    if same:
+        return sim
+    if text_sim >= CONFIG["dedup_threshold"] or sem_sim >= CONFIG["dedup_embed_threshold"]:
+        return sim
+    return None
+
+
+def _dup_desc(existing_name: str, sim: float, same: bool) -> str:
+    """生成重复提示中的描述短语，区分「同源直接判重」与「内容高度相似」。"""
+    if same:
+        return f"《{existing_name}》为同一论文的不同版本（按 arXiv 编号/文件名主体直接判重）"
+    return f"《{existing_name}》内容高度相似（综合相似度 {sim:.1f}%，含字面与语义比对）"
+
+
+def _find_duplicate(preview: str, filename: str, items):
+    """从 [(name, preview)] 中找最合适的重复/同源文献。
+
+    同源多篇命中时（如库中同时有 v1_img 与 v7），优先推荐版本号最大的那篇，
+    返回 (existing_name, similarity, version_hint) 或 None。
+    """
+    hits = []
+    for name, old_preview in items or []:
+        if name == filename:
+            continue
+        sim = _dup_score(preview, old_preview or "", name, filename)
+        if sim is not None:
+            hits.append((name, sim))
+    if not hits:
+        return None
+    same_hits = [h for h in hits if is_same_paper(h[0], filename)]
+    pool = same_hits or hits
+
+    def _ver(n: str) -> int:
+        m = re.search(r"(?<![A-Za-z])[vV](\d+)", n or "")
+        return int(m.group(1)) if m else -1
+
+    name, sim = max(pool, key=lambda x: (_ver(x[0]), x[1]))
+    return name, sim, _build_version_hint(name, filename)
 
 
 # ==========================================
@@ -220,7 +456,128 @@ def _join_ocr_line(boxes: list) -> str:
     return out
 
 
-def _cluster_ocr_lines(boxes: list) -> list:
+# 章节标题/常见标题词：命中时作为段落边界，不与上下行合并
+# 小节号后必须跟大写标题词，避免把 "3.5 days." / "0.4 seconds." 这类续行误判为标题
+_OCR_HEADING_RE = re.compile(
+    r"^(?:[1-9]\d?(?:\.\d{1,2})+\s*[A-Z]"
+    r"|[1-9]\d?\s+[A-Z][a-z]"
+    r"|\d+\.\s+[A-Z]"
+    r"|(?:Abstract|Introduction|Background|Conclusion|References|Acknowledg(?:e)?ments?|Appendix)\b)"
+)
+# 题注、列表项、公式编号等行首：同样不合并
+_OCR_NON_BODY_RE = re.compile(r"^(?:[-•*·]|\(?\d+\)|\[\d+\]|(?:Figure|Fig\.|Table)\s*\d)")
+
+
+def _fix_ocr_text(text: str) -> str:
+    """OCR 后处理：修复常见粘连/误识别，不改动识别引擎。"""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return ""
+    # 数字与全大写缩写粘连：8NVIDIA -> 8 NVIDIA（不影响 3D/5G 这类单字母）
+    t = re.sub(r"(?<=\d)(?=[A-Z]{2,})", " ", t)
+    # 小节号与标题粘连：5.2Hardware -> 5.2 Hardware；7Conclusion -> 7 Conclusion；标题内驼峰式粘连拆分
+    if re.match(r"^[1-9]\d?(?:\.\d{1,2})+(?=[A-Za-z])", t):
+        t = re.sub(r"^([1-9]\d?(?:\.\d{1,2})+)(?=[A-Za-z])", r"\1 ", t)
+        t = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", t)
+    else:
+        t = re.sub(r"^([1-9]\d?)(?=[A-Z][a-z])", r"\1 ", t)
+    # 常见 GPU 型号误识别：Pi0o / P1OO -> P100
+    t = re.sub(r"\bP[i1l][0oO][0oO]\b", "P100", t)
+    # 标点后缺空格：models,(described -> models, (described
+    t = re.sub(r",(?=[A-Za-z(])", ", ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_OCR_STOPWORDS = {
+    "a", "an", "the", "of", "to", "in", "is", "are", "was", "were", "we", "our", "that",
+    "this", "for", "with", "on", "by", "as", "at", "from", "and", "or", "be", "it", "not",
+}
+
+
+def _looks_like_table_row(text: str) -> bool:
+    """表格行/表头：不能与相邻行合并，否则整张表会被压成一行。"""
+    t = (text or "").strip()
+    toks = t.split()
+    if len(toks) < 2 or t.endswith((".", "?", "!", ";", ":")):
+        return False
+    num_re = re.compile(r"(?:\([A-Za-z]\))?[-+]?\d+(?:[.,]\d+)*[KkMm%]?")
+    num = sum(1 for x in toks if num_re.fullmatch(x))
+    # 1) 大量数字列（如 Table 3 的数值行）
+    if len(toks) >= 3 and num >= 3 and num / len(toks) >= 0.35:
+        return True
+    # 2) 行尾是数值/评分，且带引用编号、年份或数字占比高（如 Table 4 的结果行）
+    if num >= 1 and num_re.fullmatch(toks[-1]) and (
+        re.search(r"\[\d+\]|\(\d{4}\)", t) or num / len(toks) >= 0.25
+    ):
+        return True
+    # 3) 短表头：无停用词且含数字/编号（如 Parser Training WSJ23F1）
+    low = [re.sub(r"[^a-z]", "", x.lower()) for x in toks]
+    if (
+        len(toks) <= 6
+        and len(t) <= 60
+        and not any(w in _OCR_STOPWORDS for w in low)
+        and any(re.search(r"\d", x) for x in toks)
+    ):
+        return True
+    return False
+
+
+def _should_merge_ocr_line(prev: dict, pt: str, nt: str, col_right: float, col_w: float) -> bool:
+    if not pt or not nt:
+        return False
+    if _OCR_HEADING_RE.match(pt) or _OCR_HEADING_RE.match(nt):
+        return False
+    if _OCR_NON_BODY_RE.match(nt):
+        return False
+    if pt[-1] in ".?!。！？:;":
+        return False
+    # 纯数字/表格行不参与合并
+    if re.fullmatch(r"[\d\s.,%+\-]+", pt):
+        return False
+    if _looks_like_table_row(pt) or _looks_like_table_row(nt):
+        return False
+    if pt.endswith("-") and len(pt) > 1 and pt[-2].isalpha():
+        return True
+    if len(pt) < 8:
+        return False
+    # 下一行以小写/数字/括号标点开头：明显是上一行的续行
+    if nt[0].islower() or nt[0].isdigit() or nt[0] in ",;:)]}\"'（(“‘":
+        return True
+    # 下一行以大写开头：仅当上一行排满到栏右边界时才合并，避免吞并新段落
+    return prev["x1"] >= col_right - 0.12 * col_w
+
+
+def _merge_ocr_lines(lines: list) -> list:
+    """把同一栏内被 OCR 切碎的续行合并成段落，减少断句和半截行。"""
+    if not lines:
+        return []
+    col_left = min(l["x0"] for l in lines)
+    col_right = max(l["x1"] for l in lines)
+    col_w = max(1.0, col_right - col_left)
+    merged = []
+    for line in lines:
+        if not merged:
+            merged.append(dict(line))
+            continue
+        prev = merged[-1]
+        pt, nt = prev["text"].strip(), line["text"].strip()
+        if not nt:
+            continue
+        if _should_merge_ocr_line(prev, pt, nt, col_right, col_w):
+            if pt.endswith("-") and len(pt) > 1 and pt[-2].isalpha() and nt[:1].islower():
+                joined = pt[:-1] + nt
+            else:
+                joined = pt + " " + nt
+            prev["text"] = _fix_ocr_text(joined)
+            prev["x1"] = max(prev["x1"], line["x1"])
+            prev["y1"] = max(prev["y1"], line["y1"])
+            prev["cy"] = (prev["y0"] + prev["y1"]) / 2.0
+        else:
+            merged.append(dict(line))
+    return merged
+
+
+def _cluster_ocr_lines(boxes: list, merge: bool = True) -> list:
     if not boxes:
         return []
     hs = sorted(b["h"] for b in boxes)
@@ -246,13 +603,14 @@ def _cluster_ocr_lines(boxes: list) -> list:
                 "y0": b["y0"], "y1": b["y1"],
             })
     for line in lines:
-        line["text"] = _join_ocr_line(line["items"])
+        line["text"] = _fix_ocr_text(_join_ocr_line(line["items"]))
         line["cy"] = (line["y0"] + line["y1"]) / 2.0
     lines.sort(key=lambda l: (l["y0"], l["x0"]))
-    return [l for l in lines if l["text"]]
+    lines = [l for l in lines if l["text"]]
+    return _merge_ocr_lines(lines) if merge else lines
 
 
-def _ocr_result_to_text(result) -> str:
+def _ocr_result_to_text(result, merge: bool = True) -> str:
     """把 RapidOCR 的碎片结果按版面重排为正常文本行；失败时退回原始顺序。"""
     try:
         boxes = _ocr_items_to_boxes(result)
@@ -274,16 +632,16 @@ def _ocr_result_to_text(result) -> str:
         )
 
         if not two_col:
-            lines = _cluster_ocr_lines(boxes)
+            lines = _cluster_ocr_lines(boxes, merge=merge)
             return "\n".join(l["text"] for l in lines)
 
         full_boxes = [b for b in boxes if b["x0"] < mid_x - 2 and b["x1"] > mid_x + 2]
         full_ids = {id(b) for b in full_boxes}
         left_boxes = [b for b in boxes if id(b) not in full_ids and b["cx"] < mid_x]
         right_boxes = [b for b in boxes if id(b) not in full_ids and b["cx"] >= mid_x]
-        full_lines = _cluster_ocr_lines(full_boxes)
-        left_lines = _cluster_ocr_lines(left_boxes)
-        right_lines = _cluster_ocr_lines(right_boxes)
+        full_lines = _cluster_ocr_lines(full_boxes, merge=merge)
+        left_lines = _cluster_ocr_lines(left_boxes, merge=merge)
+        right_lines = _cluster_ocr_lines(right_boxes, merge=merge)
 
         out = []
         li = ri = 0
@@ -302,7 +660,135 @@ def _ocr_result_to_text(result) -> str:
         return "\n".join(str(line[1]) for line in (result or []) if len(line) > 1 and line[1])
 
 
-def _parse_pdf_bytes(contents: bytes, filename: str):
+def _large_heading_lines(page) -> List[str]:
+    """抽取页面中明显大于正文的标题行（用于定位参考文献/附录起始页，避免误取目录页或正文提及）。"""
+    out: List[str] = []
+    try:
+        d = page.get_text("dict")
+        for b in d.get("blocks", []) or []:
+            for ln in b.get("lines", []) or []:
+                spans = ln.get("spans", []) or []
+                txt = "".join(str(sp.get("text", "")) for sp in spans).strip()
+                if not txt or len(txt) > 80:
+                    continue
+                sz = max((float(sp.get("size") or 0) for sp in spans), default=0.0)
+                if sz >= float(CONFIG.get("heading_min_size", 13.5)):
+                    out.append(txt)
+    except Exception:
+        pass
+    return out
+
+
+def _ocr_raw_lines(result) -> list:
+    """RapidOCR 结果 → 未合并的原始文本行（含像素坐标），用于扫描件表格/公式原页裁剪定位。"""
+    try:
+        boxes = _ocr_items_to_boxes(result)
+        if not boxes:
+            return []
+        return _cluster_ocr_lines(boxes, merge=False)
+    except Exception:
+        return []
+
+
+def _norm_crop(x0: float, y0: float, x1: float, y1: float, W: float, H: float) -> list:
+    """把像素裁剪框归一化为 [x0,y0,x1,y1]（0~1，相对整页），与渲染 DPI 无关。"""
+    return [
+        round(max(0.0, min(1.0, x0 / W)), 4),
+        round(max(0.0, min(1.0, y0 / H)), 4),
+        round(max(0.0, min(1.0, x1 / W)), 4),
+        round(max(0.0, min(1.0, y1 / H)), 4),
+    ]
+
+
+def _formula_crop_box(line: dict, W: float, H: float) -> list:
+    x0, x1 = line["x0"] - 0.012 * W, line["x1"] + 0.012 * W
+    y0, y1 = line["y0"] - 0.008 * H, line["y1"] + 0.012 * H
+    return _norm_crop(x0, y0, x1, y1, W, H)
+
+
+def _table_crop_box(cap_line: dict, lines: list, W: float, H: float) -> list:
+    """扫描件表格：从题注行向下按行间距聚类出「题注+表体」区域（行距突然变大/遇到下一题注即停）。"""
+    inc = [cap_line]
+    cap_y0 = float(cap_line["y0"])
+    last_y1 = float(cap_line["y1"])
+    gap_max = 0.026 * H
+    later = [x for x in lines if x is not cap_line and x["y0"] > cap_y0 - 0.004 * H]
+    for l in sorted(later, key=lambda x: x["y0"]):
+        t = str(l.get("text") or "").strip()
+        if is_table_caption_line(t) or is_figure_caption_line(t):
+            if l["y0"] > last_y1 + 0.004 * H:
+                break
+        if float(l["y0"]) - last_y1 > gap_max:
+            break
+        inc.append(l)
+        last_y1 = max(last_y1, float(l["y1"]))
+    x0 = min(float(l["x0"]) for l in inc)
+    x1 = max(float(l["x1"]) for l in inc)
+    y1 = last_y1
+    if len(inc) <= 1 or (y1 - cap_y0) < 0.04 * H:
+        # 没扫到表体：向下扩一块，至少把题注下方区域带出来
+        y1 = min(H, float(cap_line["y1"]) + 0.30 * H)
+    return _norm_crop(x0 - 0.012 * W, cap_y0 - 0.008 * H, x1 + 0.012 * W, y1 + 0.010 * H, W, H)
+
+
+def _attach_scanned_crops(structure: dict, scan_info: dict, tables: list) -> dict:
+    """扫描件：给表格补「题注+原页裁剪」条目、给公式挂原页裁剪框（OCR 文本不可靠，不再转 LaTeX）。"""
+    for pg, info in (scan_info or {}).items():
+        pg = int(pg)
+        lines = info.get("lines") or []
+        W, H = float(info.get("w") or 0), float(info.get("h") or 0)
+        if not lines or W <= 0 or H <= 0:
+            continue
+        # 1) 表格：该页有题注但未抽到结构化表格 → 追加扫描件条目
+        caps = [c for c in (structure.get("table_captions") or []) if int(c.get("page") or 0) == pg]
+        if caps and not any(int(t.get("page") or 0) == pg and not t.get("scanned") for t in tables):
+            cap_lines = [l for l in lines if is_table_caption_line(str(l.get("text") or ""))]
+            for cap in caps:
+                label = str(cap.get("label") or "")
+                norm_lbl = re.sub(r"\s+", "", label.lower())[:40]
+                best, best_r = None, 0.0
+                for cl in cap_lines:
+                    r = difflib.SequenceMatcher(
+                        None, norm_lbl, re.sub(r"\s+", "", str(cl.get("text") or "").lower())[:40]
+                    ).ratio()
+                    if r > best_r:
+                        best, best_r = cl, r
+                if best is None or best_r < 0.5:
+                    continue
+                crop = _table_crop_box(best, lines, W, H)
+                tables.append({
+                    "page": pg, "rows": 0, "cols": 0, "scanned": True,
+                    "label": label, "crop": crop,
+                })
+        # 2) 公式：按原文行框给结构里的公式挂裁剪框
+        f_items = [f for f in (structure.get("formulas") or []) if int(f.get("page") or 0) == pg]
+        if f_items:
+            raw_f = [l for l in lines if is_formula_line(str(l.get("text") or ""))]
+            used = set()
+            for f in f_items:
+                raw = re.sub(r"[^a-z0-9]", "", str(f.get("raw") or "").lower())
+                best_i, best_r = -1, 0.0
+                for i, l in enumerate(raw_f):
+                    if i in used:
+                        continue
+                    cand = re.sub(r"[^a-z0-9]", "", str(l.get("text") or "").lower())
+                    r = difflib.SequenceMatcher(None, raw, cand).ratio() if raw and cand else 0.0
+                    if r > best_r:
+                        best_i, best_r = i, r
+                crop = None
+                if best_i >= 0 and best_r >= 0.45:
+                    used.add(best_i)
+                    crop = _formula_crop_box(raw_f[best_i], W, H)
+                elif raw_f:
+                    crop = _formula_crop_box(raw_f[min(len(raw_f) - 1, len(used))], W, H)
+                f.pop("latex", None)
+                f["scanned"] = True
+                if crop:
+                    f["crop"] = crop
+    return structure
+
+
+def _parse_pdf_bytes(contents: bytes, filename: str, save_assets: bool = False):
     doc = fitz.open(stream=contents, filetype="pdf")
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=CONFIG["chunk_size"],
@@ -313,6 +799,9 @@ def _parse_pdf_bytes(contents: bytes, filename: str):
     total_pages = len(doc)
     log_iv = CONFIG["parse_log_interval"]
     print(f"📖 解析 [{filename}] 共 {total_pages} 页...")
+    scanner = StructureScanner()   # 细粒度结构信号：题注/公式/参考文献/附录/图片页
+    tables: List[dict] = []
+    scan_info: dict = {}           # 扫描件页：原始 OCR 行框（供表格/公式原页裁剪定位）
 
     for page_num, page in enumerate(doc, start=1):
         if (log_iv > 0 and page_num % log_iv == 0) or page_num == 1:
@@ -328,6 +817,9 @@ def _parse_pdf_bytes(contents: bytes, filename: str):
                 result, _ = ocr_engine(img_bytes)
                 if result:
                     page_text = _ocr_result_to_text(result)
+                    raw_lines = _ocr_raw_lines(result)
+                    if raw_lines and pix.width > 0 and pix.height > 0:
+                        scan_info[page_num] = {"lines": raw_lines, "w": pix.width, "h": pix.height}
             except Exception as e:
                 print(f"⚠️ 本地 OCR 失败: {e}")
 
@@ -357,6 +849,39 @@ def _parse_pdf_bytes(contents: bytes, filename: str):
             print(f"⏭️ 第 {page_num} 页疑似目录，跳过")
             continue
 
+        # ---- 结构化解析：文本行信号（图表题注/公式/参考文献/附录）----
+        try:
+            for ln in page_text.splitlines():
+                scanner.add_line(page_num, ln)
+        except Exception:
+            pass
+        try:
+            for hl in _large_heading_lines(page):
+                scanner.add_heading_line(page_num, hl)
+        except Exception:
+            pass
+        # 表格抽取：只在本页出现「Table N / 表 N」题注时才跑 find_tables。
+        # find_tables 约 0.4~0.5s/页，539 页的书全书跑要 4 分钟；按题注页过滤后只需几秒。
+        if len(tables) < int(CONFIG.get("structure_max_tables", 20)) and page_num in scanner.table_pages():
+            try:
+                finder = page.find_tables()
+                for tb in (getattr(finder, "tables", None) or []):
+                    rows = tb.extract() or []
+                    if len(rows) < 2:
+                        continue
+                    ncols = max((len(r or []) for r in rows), default=0)
+                    if ncols < 2:
+                        continue
+                    preview = [
+                        [str(c if c is not None else "").replace("\n", " ").strip()[:40] for c in (row or [])[:6]]
+                        for row in rows[:4]
+                    ]
+                    tables.append({"page": page_num, "rows": len(rows), "cols": ncols, "preview": preview})
+                    if len(tables) >= int(CONFIG.get("structure_max_tables", 20)):
+                        break
+            except Exception:
+                pass
+
         # 把页标签注入 full_text（供前端 [Page X] 跳转与 TOC 定位）
         page_label = format_page_label(page_num)
         full_text += f"{page_label}：{page_text}\n"
@@ -367,7 +892,20 @@ def _parse_pdf_bytes(contents: bytes, filename: str):
             all_ids.append(format_chunk_id(filename, page_num, i))
 
     print(f"✅ [{filename}] 解析完成，{len(all_chunks)} 块")
-    return all_chunks, all_metadatas, all_ids, full_text
+    structure = scanner.result()
+    _attach_scanned_crops(structure, scan_info, tables)
+    structure["tables"] = tables
+    if save_assets:
+        asset_pages = set(int(x) for x in (structure.get("figure_pages") or []))
+        asset_pages |= set(int(t.get("page", 0)) for t in tables if t.get("page"))
+        if any(f.get("crop") for f in (structure.get("formulas") or [])):
+            asset_pages |= set(int(x) for x in (structure.get("formula_pages") or []))
+        _render_page_assets(doc, filename, sorted(asset_pages))
+    try:
+        doc.close()
+    except Exception:
+        pass
+    return all_chunks, all_metadatas, all_ids, full_text, structure
 
 
 def extract_title_and_refs(text: str) -> dict:
@@ -380,9 +918,9 @@ def extract_title_and_refs(text: str) -> dict:
         ref_text = text[-CONFIG["meta_ref_chars"]:]
 
     rmin, rmax = CONFIG["meta_refs_min"], CONFIG["meta_refs_max"]
-    prompt = f"""你是学术文献解析器。返回严格 JSON：
-{{"paper_title": "完整标题", "refs": ["作者 (年份) 标题核心词", "..."]}}
-refs 提取 {rmin}-{rmax} 篇核心参考文献，格式如 "Vaswani (2017) Attention"。无法提取返回空数组。
+    prompt = f"""你是学术文献解析器。根据下面的论文开头与参考文献片段，返回严格 JSON：
+{{"paper_title": "完整标题", "authors": ["作者姓名，保留原文拼写，按出现顺序，最多10个"], "affiliations": ["作者机构，保留原文，最多5个"], "abstract": "用中文概括摘要，120字以内", "refs": ["作者 (年份) 标题核心词", "..."]}}
+refs 提取 {rmin}-{rmax} 篇核心参考文献，格式如 "Vaswani (2017) Attention"。无法确定的字段返回空字符串或空数组。
 只输出 JSON，无任何解释。
 
 论文开头：
@@ -390,24 +928,168 @@ refs 提取 {rmin}-{rmax} 篇核心参考文献，格式如 "Vaswani (2017) Atte
 
 参考文献片段：
 {ref_text}"""
+
+    def _str_list(v, cap: int) -> List[str]:
+        if not isinstance(v, list):
+            return []
+        out: List[str] = []
+        for x in v:
+            if isinstance(x, (str, int, float)):
+                s = str(x).strip()
+                if s:
+                    out.append(s[:120])
+            if len(out) >= cap:
+                break
+        return out
+
     try:
         res = call_llm(prompt, is_json=True)
         data = json.loads(res.choices[0].message.content)
         title = data.get("paper_title") or ""
-        refs = data.get("refs") or []
-        if not isinstance(title, str):
-            title = ""
-        if not isinstance(refs, list):
-            refs = []
-        refs = [r for r in refs if isinstance(r, str)]
-        return {"paper_title": title.strip(), "refs": refs}
+        abstract = data.get("abstract") or ""
+        return {
+            "paper_title": title.strip() if isinstance(title, str) else "",
+            "authors": _str_list(data.get("authors"), 10),
+            "affiliations": _str_list(data.get("affiliations"), 5),
+            "abstract": abstract.strip()[:600] if isinstance(abstract, str) else "",
+            "refs": _str_list(data.get("refs"), 20),
+        }
     except Exception:
-        return {"paper_title": "", "refs": []}
+        return {"paper_title": "", "authors": [], "affiliations": [], "abstract": "", "refs": []}
 
 
-def process_meta_task(filename: str, full_text: str):
+def _meta_fields(meta: dict) -> dict:
+    """注册表里保存的精简文献元信息（供前端文献信息卡展示）。"""
+    return {
+        "title": str(meta.get("paper_title") or "").strip(),
+        "authors": list(meta.get("authors") or []),
+        "affiliations": list(meta.get("affiliations") or []),
+        "abstract": str(meta.get("abstract") or "").strip(),
+        "refs": list(meta.get("refs") or [])[:20],
+    }
+
+
+_FORMULA_LATEX_PROMPT = """你是学术论文排版助手。下面是从论文 PDF 文本层提取的候选公式行（可能夹带 OCR/提取噪声，也可能有些其实不是公式）。
+请把每条尽量转换成标准 LaTeX 数学表达式，规则：
+1. 只输出 JSON：{"items":[{"i":1,"latex":"..."}]}，i 与输入编号一致；
+2. 不要加 $ 或 \\begin{equation} 等包裹；
+3. 下标/上标用 _ 和 ^，乘以用 \\cdot，希腊字母用 \\alpha 等，分式用 \\frac，根号用 \\sqrt，矩阵/多行可省略；
+4. 如果某行明显是正文叙述/无法可靠还原，latex 返回空字符串 ""；
+5. 只输出 JSON，不要解释。
+
+候选行：
+{lines}"""
+
+
+def _clean_latex(tex: str) -> str:
+    t = str(tex or "").strip()
+    if t.startswith("$$") and t.endswith("$$") and len(t) > 4:
+        t = t[2:-2].strip()
+    elif t.startswith("$") and t.endswith("$") and len(t) > 2:
+        t = t[1:-1].strip()
+    if t.startswith("\\[") and t.endswith("\\]"):
+        t = t[2:-2].strip()
+    # 去掉模型偶发的尾部多余反斜杠（如 \right\} 后面多一个 \），否则 KaTeX 报错整条变红
+    while t.endswith("\\"):
+        t = t[:-1].rstrip()
+    return t[:300]
+
+
+def _latex_alnum(text: str) -> str:
+    t = re.sub(r"\\[a-zA-Z]+", " ", str(text or ""))
+    return re.sub(r"[^a-z0-9]+", "", t.lower())
+
+
+def _latex_matches_raw(raw: str, tex: str) -> bool:
+    """校验模型返回的 LaTeX 是否确实对应这条原文行（防止批量返回的编号错位）。"""
+    a = re.sub(r"[^a-z0-9]+", "", str(raw or "").lower())
+    b = _latex_alnum(tex)
+    if not a or not b:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.5
+
+
+def _parse_latex_items(content: str) -> dict:
+    chunks = []
+    try:
+        chunks = [json.loads(content)]
+    except Exception:
+        for ln in content.splitlines():
+            ln = ln.strip().strip(",")
+            if not ln:
+                continue
+            try:
+                chunks.append(json.loads(ln))
+            except Exception:
+                pass
+    mapping = {}
+    for ch in chunks:
+        items = ch.get("items") if isinstance(ch, dict) else None
+        if items is None and isinstance(ch, dict) and "i" in ch:
+            items = [ch]
+        for it in (items or []):
+            if not isinstance(it, dict):
+                continue
+            try:
+                idx = int(it.get("i"))
+            except (ValueError, TypeError):
+                continue
+            tex = _clean_latex(it.get("latex") or "")
+            if tex:
+                mapping[idx] = tex
+    if not mapping:
+        for m in re.finditer(r'\{\s*"i"\s*:\s*(\d+)\s*,\s*"latex"\s*:\s*"((?:\\.|[^"\\])*)"\s*\}', content):
+            try:
+                tex = _clean_latex(json.loads('"' + m.group(2) + '"'))
+            except Exception:
+                tex = _clean_latex(m.group(2))
+            if tex:
+                mapping.setdefault(int(m.group(1)), tex)
+    return mapping
+
+
+def _convert_formulas_to_latex(formulas):
+    """调用 LLM 把候选公式行转成 LaTeX（分批 + 对齐校验，失败/错位时保留原文 raw）。
+    扫描件公式（带 scanned/crop）：OCR 文本不可靠，不转 LaTeX，保留原页裁剪框由前端直接看图。"""
+    items = [dict(x) for x in (formulas or []) if isinstance(x, dict) and str(x.get("raw", "")).strip()]
+    if not items:
+        return []
+    todo = [x for x in items if not x.get("scanned") and not x.get("crop")]
+    if not todo:
+        return items
+    todo = todo[: max(1, int(CONFIG.get("structure_max_formulas", 40)))]
+    batch_size = 6
+    for start in range(0, len(todo), batch_size):
+        batch = todo[start:start + batch_size]
+        lines = "\n".join(f"{i + 1}. {str(it.get('raw', ''))[:160]}" for i, it in enumerate(batch))
+        try:
+            prompt = _FORMULA_LATEX_PROMPT.replace("{lines}", lines)
+            res = call_llm(prompt, is_json=True)
+            mapping = _parse_latex_items(str(res.choices[0].message.content or ""))
+        except Exception as e:
+            print(f"⚠️ 公式 LaTeX 转换失败（保留原文行）: {e}")
+            continue
+        for i, it in enumerate(batch):
+            tex = mapping.get(i + 1)
+            if not tex:
+                continue
+            if _latex_matches_raw(it.get("raw", ""), tex):
+                it["latex"] = tex
+            else:
+                print(f"⚠️ 公式对齐校验未通过，丢弃错位 LaTeX: {str(it.get('raw'))[:40]!r} -> {tex[:50]!r}")
+    return todo
+
+
+def process_meta_task(filename: str, full_text: str, formulas=None):
+    if filename not in _load_registry():
+        print(f"⏭️ [{filename}] 已不在库中，跳过后台元信息任务")
+        return
     print(f"⏳ 后台提取 [{filename}] 元数据...")
     meta = extract_title_and_refs(full_text)
+    # LLM 抽取期间文献可能已被删除/覆盖：写向量块前再确认一次，避免留下孤儿参考文献块
+    if filename not in _load_registry():
+        print(f"⏭️ [{filename}] 已不在库中，放弃写入后台结果")
+        return
     real_refs = meta["refs"]
     ref_id = f"{filename}{CONFIG['references_block_id_suffix']}"
     empty_doc = CONFIG["fallback_no_refs_found"]
@@ -426,11 +1108,52 @@ def process_meta_task(filename: str, full_text: str):
         print(f"✅ [{filename}] 参考文献 {len(real_refs)} 条")
     except Exception as e:
         print(f"❌ 后台写入失败: {e}")
+    # 把标题/作者/机构/摘要/参考文献列表写入登记表，供 /doc_pages 返回给前端展示
+    try:
+        fields = _meta_fields(meta)
+        fields["refs_count"] = len(real_refs)
+        registry = _load_registry()
+        if filename in registry:
+            registry[filename]["meta"] = fields
+            st = registry[filename].get("structure") or {}
+            if formulas:
+                conv = _convert_formulas_to_latex(formulas)
+                st["formulas"] = conv
+                if conv:
+                    st["formula_count"] = sum(1 for x in conv if x.get("latex")) or len(conv)
+            if st.get("references_start_page") and not st.get("reference_entries"):
+                _fill_reference_entries(st, _pages_map_from_collection(filename))
+            registry[filename]["structure"] = st
+            _save_registry(registry)
+    except Exception as e:
+        print(f"❌ 元信息写入登记表失败: {e}")
 
 
 def _ingest_pdf(contents: bytes, filename: str, background_tasks: BackgroundTasks):
-    all_chunks, all_metadatas, all_ids, full_text = _parse_pdf_bytes(contents, filename)
+    all_chunks, all_metadatas, all_ids, full_text, structure = _parse_pdf_bytes(contents, filename, save_assets=True)
+    # 表格坐标重建：只对结构里已识别的表格页，按词坐标重建“列对齐”的 markdown 表（失败不影响入库）
+    try:
+        from tablegrid import extract_pdf_grids
+        tbls = structure.get("tables") or []
+        tpages = [int(t.get("page") or 0) for t in tbls if int(t.get("page") or 0) > 0]
+        if tpages:
+            grids = extract_pdf_grids(contents, tpages)
+            for t in tbls:
+                g = grids.get(int(t.get("page") or 0))
+                if g:
+                    t["grid"] = g
+            print(f"🧮 [{filename}] 表格坐标重建：{sum(1 for t in tbls if t.get('grid'))}/{len(tbls)} 张")
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ [{filename}] 表格坐标重建失败（回退原文）：{e}")
     toc = _extract_pdf_toc(contents)
+    if not toc:
+        # 扫描件/无书签 PDF：用 OCR 文本按编号与章节名推断一~三级标题树
+        try:
+            toc = infer_toc_from_pages(_pages_map_from_full_text(full_text))
+            if toc:
+                print(f"🧭 [{filename}] 无书签，已由正文推断标题树 {len(toc)} 条")
+        except Exception as e:
+            print(f"⚠️ 推断标题树失败: {e}")
 
     if all_chunks:
         print("🧹 清理旧数据...")
@@ -446,7 +1169,7 @@ def _ingest_pdf(contents: bytes, filename: str, background_tasks: BackgroundTask
                 ids=all_ids[i:i + batch_size],
             )
 
-    background_tasks.add_task(process_meta_task, filename, full_text)
+    background_tasks.add_task(process_meta_task, filename, full_text, structure.get("formulas") or [])
 
     registry = _load_registry()
     registry[filename] = {
@@ -454,6 +1177,8 @@ def _ingest_pdf(contents: bytes, filename: str, background_tasks: BackgroundTask
         "chunks": len(all_chunks),
         "upload_time": datetime.now().isoformat(),
         "toc": toc,
+        "meta": {},          # 后台任务写入：标题 / 作者 / 机构 / 摘要
+        "structure": structure,  # 表格 / 图表题注 / 公式页 / 参考文献页 / 附录页
     }
     _save_registry(registry)
     return all_chunks, full_text, toc
@@ -473,24 +1198,29 @@ def upload_pdf(
         contents = file.file.read()
 
         if not force:
-            preview = _preview_pdf_text(contents)
-            if preview.strip():
-                registry = _load_registry()
-                for existing_name, info in registry.items():
-                    if existing_name == file.filename:
-                        continue
-                    old_preview = info.get("preview", "")
-                    if not old_preview:
-                        continue
-                    sim = difflib.SequenceMatcher(None, preview, old_preview).ratio() * 100
-                    if sim >= CONFIG["dedup_threshold"]:
-                        return {
-                            "status": "duplicate",
-                            "similarity": round(sim, 1),
-                            "existing": existing_name,
-                            "version_hint": _build_version_hint(existing_name, file.filename),
-                            "message": f"检测到与《{existing_name}》相似度 {sim:.1f}%，是否覆盖？",
-                        }
+            preview = _preview_for_dedup(contents)
+            registry = _load_registry()
+            hit = _find_duplicate(
+                preview, file.filename,
+                [(n, info.get("preview", "")) for n, info in registry.items()],
+            )
+            if hit:
+                existing_name, sim, vhint = hit
+                same = is_same_paper(existing_name, file.filename)
+                return {
+                    "status": "duplicate",
+                    "similarity": sim,
+                    "same_source": same,
+                    "existing": existing_name,
+                    "version_hint": vhint,
+                    "message": f"检测到与{_dup_desc(existing_name, sim, same)}，是否覆盖？",
+                }
+
+        if force:
+            # 确认覆盖旧版：同源旧版本一并移除，避免库中同时残留两版
+            registry = _load_registry()
+            for old in [n for n in list(registry.keys()) if n != file.filename and is_same_paper(n, file.filename)]:
+                _delete_doc_entry(old)
 
         all_chunks, full_text, toc = _ingest_pdf(contents, file.filename, background_tasks)
         html_text = wrap_citation_anchors(full_text)
@@ -526,50 +1256,41 @@ def upload_pdf_batch(
 
             duplicate_found = False
             if not force:
-                preview = _preview_pdf_text(contents)
+                preview = _preview_for_dedup(contents)
 
-                if preview.strip():
-                    # 1) 与已有库比对
-                    registry = _load_registry()
-                    for existing_name, info in registry.items():
-                        if existing_name == file.filename:
-                            continue
-                        old_preview = info.get("preview", "")
-                        if not old_preview:
-                            continue
-                        sim = difflib.SequenceMatcher(None, preview, old_preview).ratio() * 100
-                        if sim >= CONFIG["dedup_threshold"]:
-                            results.append({
-                                "filename": file.filename,
-                                "status": "duplicate",
-                                "similarity": round(sim, 1),
-                                "existing": existing_name,
-                                "version_hint": _build_version_hint(existing_name, file.filename),
-                                "message": f"与库中《{existing_name}》相似度 {sim:.1f}%",
-                            })
-                            duplicate_found = True
-                            break
-
-                    # 2) 与本批已入库比对
-                    if not duplicate_found:
-                        for prev_name, prev_preview in uploaded_in_batch:
-                            if prev_name == file.filename:
-                                continue
-                            sim = difflib.SequenceMatcher(None, preview, prev_preview).ratio() * 100
-                            if sim >= CONFIG["dedup_threshold"]:
-                                results.append({
-                                    "filename": file.filename,
-                                    "status": "duplicate",
-                                    "similarity": round(sim, 1),
-                                    "existing": prev_name,
-                                    "version_hint": _build_version_hint(prev_name, file.filename),
-                                    "message": f"与本批《{prev_name}》相似度 {sim:.1f}%",
-                                })
-                                duplicate_found = True
-                                break
+                # 1) 与已有库比对（同源直接判重；普通文献按字面/语义相似度阈值；同源多篇优先推荐最新版）
+                registry = _load_registry()
+                hit = _find_duplicate(
+                    preview, file.filename,
+                    [(n, info.get("preview", "")) for n, info in registry.items()],
+                )
+                scope = "库中"
+                # 2) 与本批已入库比对
+                if not hit:
+                    hit = _find_duplicate(preview, file.filename, uploaded_in_batch)
+                    scope = "本批"
+                if hit:
+                    existing_name, sim, vhint = hit
+                    same = is_same_paper(existing_name, file.filename)
+                    results.append({
+                        "filename": file.filename,
+                        "status": "duplicate",
+                        "similarity": sim,
+                        "same_source": same,
+                        "existing": existing_name,
+                        "version_hint": vhint,
+                        "message": f"与{scope}{_dup_desc(existing_name, sim, same)}",
+                    })
+                    duplicate_found = True
 
             if duplicate_found:
                 continue
+
+            if force:
+                # 确认覆盖旧版：同源旧版本一并移除，避免库中同时残留两版
+                registry = _load_registry()
+                for old in [n for n in list(registry.keys()) if n != file.filename and is_same_paper(n, file.filename)]:
+                    _delete_doc_entry(old)
 
             all_chunks, full_text, toc = _ingest_pdf(contents, file.filename, background_tasks)
             uploaded_in_batch.append((file.filename, full_text[:CONFIG["dedup_preview_chars"]]))
@@ -592,7 +1313,8 @@ def upload_pdf_batch(
     error_count = sum(1 for r in results if r["status"] == "error")
 
     return {
-        "status": "success" if success_count > 0 else "all_failed",
+        # 全为重复时返回 duplicate（供前端弹窗确认），只有确实全部报错才是 all_failed
+        "status": "success" if success_count > 0 else ("duplicate" if duplicate_count > 0 else "all_failed"),
         "total": len(files),
         "success_count": success_count,
         "duplicate_count": duplicate_count,
@@ -616,24 +1338,195 @@ def list_docs():
 @app.post("/delete_doc")
 async def delete_doc(filename: str = Form(...)):
     try:
-        collection.delete(where={"source": filename})
-        registry = _load_registry()
-        if filename in registry:
-            registry.pop(filename)
-            _save_registry(registry)
+        _delete_doc_entry(filename)
         return {"status": "success", "message": f"已删除 {filename}"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+@app.post("/rename_doc")
+def rename_doc(old: str = Form(...), new: str = Form(...)):
+    """重命名文献（CRUD 的 Update）：同步更新向量块 source、登记表、图表预览图与翻译缓存目录。"""
+    old_name = (old or "").strip()
+    new_name = (new or "").strip()
+    if not old_name or not new_name:
+        return {"status": "error", "message": "缺少文件名"}
+    if any(ch in new_name for ch in "/\\:"):
+        return {"status": "error", "message": "文件名不能包含路径分隔符"}
+    if not new_name.lower().endswith(".pdf"):
+        new_name += ".pdf"
+    if new_name == old_name:
+        return {"status": "success", "name": new_name}
+    registry = _load_registry()
+    if old_name not in registry:
+        return {"status": "error", "message": "文献不存在"}
+    if new_name in registry:
+        return {"status": "error", "message": "已存在同名文献"}
+    try:
+        res = collection.get(where={"source": old_name})
+        ids = res.get("ids") or []
+        metas = res.get("metadatas") or []
+        if ids:
+            new_metas = []
+            for m in metas:
+                m = dict(m or {})
+                m["source"] = new_name
+                new_metas.append(m)
+            collection.update(ids=ids, metadatas=new_metas)
+    except Exception as e:
+        return {"status": "error", "message": f"更新向量库失败: {e}"}
+    # 迁移图表预览图目录
+    try:
+        od, nd = _asset_dir(old_name), _asset_dir(new_name)
+        if os.path.isdir(od):
+            if os.path.isdir(nd):
+                shutil.rmtree(nd, ignore_errors=True)
+            os.replace(od, nd)
+    except Exception as e:
+        print(f"⚠️ 迁移预览图失败: {e}")
+    # 迁移翻译缓存目录（缓存按 sha1(doc)[:16] 分目录）
+    try:
+        cbase = os.path.join(os.path.dirname(CONFIG["doc_registry_path"]), "translate_cache")
+        oc = os.path.join(cbase, hashlib.sha1(old_name.encode("utf-8")).hexdigest()[:16])
+        nc = os.path.join(cbase, hashlib.sha1(new_name.encode("utf-8")).hexdigest()[:16])
+        if os.path.isdir(oc):
+            if os.path.isdir(nc):
+                shutil.rmtree(nc, ignore_errors=True)
+            os.replace(oc, nc)
+    except Exception as e:
+        print(f"⚠️ 迁移翻译缓存失败: {e}")
+    entry = registry.pop(old_name)
+    registry[new_name] = entry
+    _save_registry(registry)
+    return {"status": "success", "old": old_name, "new": new_name, "message": f"已重命名为 {new_name}"}
+
+
+@app.get("/doc_asset")
+def doc_asset(doc: str, page: int, x0: float = 0.0, y0: float = 0.0, x1: float = 0.0, y1: float = 0.0):
+    """返回某篇文献某页的渲染图（图表/表格预览）；带 x0,y0,x1,y1（0~1 归一化）时返回原页裁剪图。"""
+    path = os.path.join(_asset_dir(doc), f"p{int(page)}.png")
+    if not os.path.isfile(path):
+        return Response(status_code=404, content=b"")
+    if x1 > x0 and y1 > y0:
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                w, h = im.size
+                box = (
+                    int(max(0.0, min(1.0, x0)) * w),
+                    int(max(0.0, min(1.0, y0)) * h),
+                    int(max(0.0, min(1.0, x1)) * w),
+                    int(max(0.0, min(1.0, y1)) * h),
+                )
+                if box[2] - box[0] >= 8 and box[3] - box[1] >= 8:
+                    crop = im.crop(box)
+                    buf = io.BytesIO()
+                    crop.save(buf, format="PNG")
+                    return Response(
+                        content=buf.getvalue(),
+                        media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=3600"},
+                    )
+        except Exception as e:
+            print(f"⚠️ 原页裁剪失败，返回整页图: {e}")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.post("/parse_only")
 def parse_only(file: UploadFile = File(...)):
     try:
         contents = file.file.read()
-        _, _, _, full_text = _parse_pdf_bytes(contents, file.filename)
+        _, _, _, full_text, _ = _parse_pdf_bytes(contents, file.filename)
         return {"status": "success", "text": wrap_citation_anchors(full_text)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+@app.post("/doc_analyze")
+def doc_analyze(doc: str = Form(...)):
+    """对库中已有文献补跑结构化元信息解析（标题/作者/机构/摘要 + 参考文献），结果写回登记表。"""
+    try:
+        res = collection.get(where={"source": doc})
+        docs = res.get("documents") or []
+        metas = res.get("metadatas") or []
+        ref_type = CONFIG["references_meta_type"]
+        ref_page = CONFIG["reference_page_sentinel"]
+        parts: List[str] = []
+        total = 0
+        for text, m in zip(docs, metas):
+            m = m or {}
+            if m.get("type") == ref_type or str(m.get("page")) == str(ref_page):
+                continue
+            s = str(text or "")
+            parts.append(s)
+            total += len(s)
+            if total >= CONFIG.get("meta_head_chars", 3000) * 8:
+                break
+        full_text = "\n".join(parts)
+        if not full_text.strip():
+            return {"status": "error", "message": "该文献暂无可解析文本（可能为扫描件 OCR 失败）"}
+        meta = extract_title_and_refs(full_text)
+        fields = _meta_fields(meta)
+        fields["refs_count"] = len(meta.get("refs") or [])
+
+        # 从 Chroma 全量文本重建页面级结构信号（公式片段等），并做 LaTeX 转换
+        formula_struct = {}
+        pages_map = {}
+        try:
+            res_all = collection.get(where={"source": doc})
+            for t, m in zip(res_all.get("documents") or [], res_all.get("metadatas") or []):
+                m = m or {}
+                if m.get("type") == ref_type or str(m.get("page")) == str(ref_page):
+                    continue
+                try:
+                    pg = int(float(m.get("page")))
+                except (ValueError, TypeError):
+                    continue
+                cleaned = re.sub(r"^《第 \d+ 页》[：:]?\s*", "", str(t or ""))
+                pages_map.setdefault(pg, []).append(cleaned)
+            formula_struct = text_structure_from_pages(pages_map)
+        except Exception as e:
+            print(f"⚠️ 重建结构信号失败: {e}")
+
+        registry = _load_registry()
+        if doc in registry:
+            registry[doc]["meta"] = fields
+            prev = registry[doc].get("structure") or {}
+            if formula_struct:
+                forms = formula_struct.get("formulas") or []
+                prev_forms = prev.get("formulas") or []
+                scanned_forms = [x for x in prev_forms if isinstance(x, dict) and (x.get("scanned") or x.get("crop"))]
+                if scanned_forms:
+                    # 扫描件公式已用「原页裁剪图」呈现：不用 OCR 文本重建，避免覆盖裁剪框/写入不可靠 LaTeX
+                    prev["formulas"] = prev_forms
+                elif forms:
+                    conv = _convert_formulas_to_latex(forms)
+                    prev["formulas"] = conv
+                    prev["formula_count"] = sum(1 for x in conv if x.get("latex")) or len(conv)
+                if formula_struct.get("formula_pages"):
+                    prev["formula_pages"] = sorted(set(prev.get("formula_pages") or []) | set(formula_struct["formula_pages"]))
+                if formula_struct.get("references_start_page") and not prev.get("references_start_page"):
+                    prev["references_start_page"] = formula_struct["references_start_page"]
+                if formula_struct.get("appendix_start_page") and not prev.get("appendix_start_page"):
+                    prev["appendix_start_page"] = formula_struct["appendix_start_page"]
+                registry[doc]["structure"] = prev
+            start_ref = int(prev.get("references_start_page") or (formula_struct or {}).get("references_start_page") or 0)
+            if start_ref > 0:
+                prev["references_start_page"] = start_ref
+                if not prev.get("reference_entries"):
+                    _fill_reference_entries(prev, pages_map)
+                registry[doc]["structure"] = prev
+            if not (registry[doc].get("toc") or []) and pages_map:
+                try:
+                    toc_inf = infer_toc_from_pages(pages_map)
+                    if toc_inf:
+                        registry[doc]["toc"] = toc_inf
+                except Exception as e:
+                    print(f"⚠️ 推断标题树失败: {e}")
+            _save_registry(registry)
+        return {"status": "success", "meta": fields}
+    except Exception as e:
+        return {"status": "error", "message": f"解析失败: {e}"}
 
 
 # ==========================================
@@ -846,16 +1739,32 @@ async def compare_docs(req: CompareReq):
 # 模块一：去重与差异
 # ==========================================
 @app.post("/dedup")
-async def check_dedup(text1: str = Form(...), text2: str = Form(...)):
+async def check_dedup(
+    text1: str = Form(...),
+    text2: str = Form(...),
+    name1: str = Form(""),
+    name2: str = Form(""),
+):
     try:
         cap = CONFIG["dedup_compare_chars"]
         matcher = difflib.SequenceMatcher(None, text1[:cap], text2[:cap])
-        similarity_score = round(matcher.ratio() * 100, 1)
-        is_duplicate = similarity_score >= CONFIG["dedup_threshold"]
+        text_score = round(matcher.ratio() * 100, 1)
+        sem_score = _semantic_sim_pct(text1[:cap], text2[:cap])
+        similarity_score = max(text_score, sem_score)
+        same_source = bool(name1 and name2 and is_same_paper(name1, name2))
+        is_duplicate = (
+            same_source
+            or text_score >= CONFIG["dedup_threshold"]
+            or sem_score >= CONFIG["dedup_embed_threshold"]
+        )
         prompt_cap = CONFIG["dedup_prompt_chars"]
 
+        same_note = (
+            "注：两份文件名同源（同一论文的不同版本，已按 arXiv 编号/文件名主体直接判重）。\n"
+            if same_source else ""
+        )
         prompt = f"""你是学术查重引擎。系统底层算法已确定两段文本相似度为 {similarity_score}%。
-请对比这两段文本，指出具体细微差异，并给用户提出处理建议。
+{same_note}请对比这两段文本，指出具体细微差异，并给用户提出处理建议。
 🚨 无论原文语言，必须严格使用中文（简体）输出，学术专有名词可保留英文。
 
 返回严格 JSON：
@@ -875,9 +1784,9 @@ async def check_dedup(text1: str = Form(...), text2: str = Form(...)):
             print("大模型分析差异失败:", e)
             message = "文本高度相似，建议检查引用的准确性和完整性。"
 
-        return {"similarity": similarity_score, "is_duplicate": is_duplicate, "message": message}
+        return {"similarity": similarity_score, "is_duplicate": is_duplicate, "same_source": same_source, "message": message}
     except Exception as e:
-        return {"similarity": 0, "is_duplicate": False, "message": f"比对失败: {str(e)}"}
+        return {"similarity": 0, "is_duplicate": False, "same_source": False, "message": f"比对失败: {str(e)}"}
 
 
 @app.post("/diff")
@@ -887,6 +1796,7 @@ async def compare_diff(text_old: str = Form(...), text_new: str = Form(...)):
         n = CONFIG["diff_summary_sentences"]
         prompt = (
             f"你是一个学术审稿人。请用 {n} 句话总结【新版】相较于【旧版】的主要修订差异。\n"
+            "无论原文是中文还是英文，必须严格使用简体中文输出（论文专有名词、数据集名、指标名可保留英文）。\n"
             f"旧版片段：\n{text_old[:cap]}\n\n新版片段：\n{text_new[:cap]}"
         )
         response = call_llm(prompt)
@@ -1936,6 +2846,13 @@ def healthz():
 #       AGENT_TOOLS 与 _execute_tool_sync 保留，供 agent2 复用旧 6 个工具。
 # ==========================================
 from agent2 import build_agent2_router
+from conv_memory import build_conv_memory_router, memory_block, after_turn
+
+_MEM_DEPS = {
+    "cfg": CONFIG,
+    "llm": call_llm,
+    "parse_json_loose": parse_json_loose,
+}
 
 app.include_router(build_agent2_router({
     "cfg": CONFIG,
@@ -1948,7 +2865,13 @@ app.include_router(build_agent2_router({
     "format_rag_context": format_rag_context,
     "is_reference_page": is_reference_page,
     "is_reference_type": is_reference_type,
+    # 跨对话记忆 M1：同意后才注入（memory_block），每 2 轮后台提炼摘要（after_turn）
+    "memory_block": lambda conv_id: memory_block(_MEM_DEPS, conv_id),
+    "after_turn": lambda conv_id, bucket="": after_turn(_MEM_DEPS, conv_id, bucket),
 }))
+
+# 跨对话记忆 M1：/memory/candidates、/memory/consent、/memory/attached、/memory/summarize
+app.include_router(build_conv_memory_router(_MEM_DEPS))
 
 
 # ==========================================

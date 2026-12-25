@@ -71,13 +71,20 @@ CONFIG = {
     "ref_prefix_cleanup_pattern": os.getenv("REF_PREFIX_CLEANUP_PATTERN", r"^([\(\[]\d+[\)\]]|\d+[\.\)])\s*"),
 
     # ---------- 查重 ----------
-    "dedup_threshold": _float("DEDUP_THRESHOLD", 85.0),
+    "dedup_threshold": _float("DEDUP_THRESHOLD", 75.0),
+    "dedup_embed_threshold": _float("DEDUP_EMBED_THRESHOLD", 85.0),  # 语义相似度阈值（embedding 余弦 * 100，与 dedup_threshold 同量纲）
     "dedup_preview_chars": _int("DEDUP_PREVIEW_CHARS", 15000),
     "dedup_preview_pages": _int("DEDUP_PREVIEW_PAGES", 5),
     "dedup_compare_chars": _int("DEDUP_COMPARE_CHARS", 15000),
     "dedup_prompt_chars": _int("DEDUP_PROMPT_CHARS", 4000),
     "diff_prompt_chars": _int("DIFF_PROMPT_CHARS", 3000),
     "diff_summary_sentences": _int("DIFF_SUMMARY_SENTENCES", 3),
+    "structure_max_tables": _int("STRUCTURE_MAX_TABLES", 20),  # 单篇文献最多抽取的表格数
+    "structure_max_formulas": _int("STRUCTURE_MAX_FORMULAS", 40),  # 单篇文献最多保留/转换的公式片段数
+    "doc_asset_dir": os.path.join(BASE_DIR, "doc_assets"),         # 图表页渲染图（供解析卡片展示）
+    "asset_render_dpi": _int("ASSET_RENDER_DPI", 110),             # 图表页预览图 DPI
+    "structure_max_assets": _int("STRUCTURE_MAX_ASSETS", 12),      # 单篇文献最多渲染的图表页数
+    "heading_min_size": float(os.getenv("HEADING_MIN_SIZE", "13.5")),  # 大字号标题行判定（确定参考文献/附录起始页）
 
     # ---------- RAG ----------
     "rag_top_k": _int("RAG_TOP_K", 20),

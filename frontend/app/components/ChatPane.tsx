@@ -9,6 +9,7 @@ import React, { useEffect, useRef, useState } from "react";
 import AgentStepsCard from "./AgentStepsCard";
 import Markdown from "./Markdown";
 import type { AgentEvent } from "./useAgentStream";
+import type { MemoryCandidate } from "../lib/api";
 
 export interface Turn {
   q: string;
@@ -27,6 +28,8 @@ interface Props {
   setInput: (v: string) => void;
   onSend: () => void;
   onStop: () => void;
+  /** 推荐提问：点击直接发送（不等输入框状态） */
+  onQuickAsk?: (q: string) => void;
 
   selected: string[];
   activeDoc: string;
@@ -40,6 +43,14 @@ interface Props {
   onOpenCanvas: () => void;
   onOpenArxiv: () => void;
   error?: string;
+
+  /* 跨对话记忆 M1：同意开关 + 记忆角标 */
+  memoryCandidates?: MemoryCandidate[];
+  memorySelected?: string[];
+  onMemoryToggle?: (id: string) => void;
+  onMemoryAccept?: (ids: string[]) => void;
+  onMemoryDecline?: () => void;
+  memoryBanner?: { count: number; text: string } | null;
 }
 
 const SUGGESTIONS: Array<{ icon: string; title: string; desc: string; prompt?: string; kind?: "graph" }> = [
@@ -47,6 +58,20 @@ const SUGGESTIONS: Array<{ icon: string; title: string; desc: string; prompt?: s
   { icon: "🧮", title: "算一算指标", desc: "用 python_eval 把 BLEU 从 41.0 提到 41.8 算成百分比", prompt: "把 BLEU 从 41.0 提升到 41.8，提升百分比是多少？请用 python_eval 计算，并说明它对不上之前哪项结论。" },
   { icon: "🕸", title: "生成引用图谱", desc: "点一下直接打开右侧「引用图谱」页签，从已选文献挖基石论文", kind: "graph" },
   { icon: "✍️", title: "从 Idea 写框架", desc: "点一下把要求填入输入框；发送后结果在右侧「框架」页签展示", prompt: "帮我生成论文框架，我的 Idea 是：" },
+];
+
+// 推荐提问：按选中 1 篇 / 多篇动态给出，点一下直接发送（不用记问法）
+const QUICK_SINGLE = [
+  "这篇的主要内容是什么，分三点",
+  "用到什么方法",
+  "这篇的最后一章讲什么",
+  "作者是谁",
+  "这篇的核心贡献是什么",
+];
+const QUICK_MULTI = [
+  "对比两篇的主要内容",
+  "对比两篇的方法",
+  "对比两篇对注意力机制的讲法",
 ];
 
 export default function ChatPane(p: Props) {
@@ -111,6 +136,45 @@ export default function ChatPane(p: Props) {
 
       {/* 消息滚动区 */}
       <div className="pp-chat" ref={scrollerRef}>
+        {p.memoryCandidates && p.memoryCandidates.length > 0 && (
+          <div className="pp-memcard">
+            <div className="pp-memcard-head">🧠 要带上上次聊的记忆吗？</div>
+            <div className="pp-memcard-sub">
+              来自同一文献的上一个对话（仅作背景参考，与当前说法冲突以当前为准）；不同意则本对话空白开始。
+            </div>
+            {p.memoryCandidates.map((c) => (
+              <label key={c.id} className="pp-memcard-item">
+                <input
+                  type="checkbox"
+                  checked={(p.memorySelected || []).includes(c.id)}
+                  onChange={() => p.onMemoryToggle?.(c.id)}
+                />
+                <span className="pp-memcard-title">{c.title}</span>
+                <span className="pp-memcard-dim">{c.summary_head || "（无摘要）"}</span>
+              </label>
+            ))}
+            <div className="pp-memcard-actions">
+              <button
+                className="pp-membtn primary"
+                disabled={!(p.memorySelected || []).length}
+                onClick={() => p.onMemoryAccept?.(p.memorySelected || [])}
+              >
+                带入记忆继续（{(p.memorySelected || []).length}）
+              </button>
+              <button className="pp-membtn" onClick={p.onMemoryDecline}>
+                空白开始
+              </button>
+            </div>
+          </div>
+        )}
+
+        {p.memoryBanner && p.memoryBanner.count > 0 && (
+          <details className="pp-membar">
+            <summary>🧠 本次回答参考了 {p.memoryBanner.count} 条历史记忆 ▸ 查看</summary>
+            <pre>{p.memoryBanner.text}</pre>
+          </details>
+        )}
+
         {empty ? (
           <div className="pp-hero">
             <h1>把一篇论文，读成一场对话</h1>
@@ -199,6 +263,23 @@ export default function ChatPane(p: Props) {
                     ×
                   </button>
                 </span>
+              ))}
+            </div>
+          )}
+
+          {p.selected.length > 0 && (
+            <div className="pp-quick-row">
+              <span className="pp-quick-label">试试这样问</span>
+              {(p.selected.length > 1 ? QUICK_MULTI : QUICK_SINGLE).map((q) => (
+                <button
+                  key={q}
+                  className="pp-quick"
+                  disabled={p.running}
+                  title="点击直接发送"
+                  onClick={() => p.onQuickAsk?.(q)}
+                >
+                  {q}
+                </button>
               ))}
             </div>
           )}

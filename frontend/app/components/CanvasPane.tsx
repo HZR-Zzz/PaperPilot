@@ -9,8 +9,11 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import katex from "katex";
 import {
+  API_BASE,
   fetchDocPages,
+  analyzeDoc,
   fetchGraph,
   textAction,
   translateStream,
@@ -19,6 +22,8 @@ import {
   type TextActionKind,
   type CsvChartResult,
   type TocItem,
+  type DocMeta,
+  type DocStructure,
 } from "../lib/api";
 import { UI } from "../uiConstants";
 import type { FrameworkPayload } from "./useAgentStream";
@@ -41,6 +46,25 @@ function findAllCites(text: string, refId: number): number[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) out.push(m.index);
   return out;
+}
+
+/** KaTeX 渲染公式；解析失败/无 latex 时由调用方退回原文 */
+function Tex({ tex }: { tex: string }) {
+  const src = React.useMemo(() => String(tex || "").replace(/\\+\s*$/, "").trim(), [tex]);
+  const html = React.useMemo(() => {
+    try {
+      return katex.renderToString(src, {
+        displayMode: false,
+        throwOnError: true,
+        strict: "ignore",
+        output: "html",
+      });
+    } catch {
+      return "";
+    }
+  }, [src]);
+  if (!html) return <code className="pp-tex-raw">{tex.replace(/\\+\s*$/, "")}</code>;
+  return <span className="pp-tex" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 interface Props {
@@ -69,9 +93,14 @@ export default function CanvasPane(p: Props) {
   const [msg, setMsg] = useState("");
   const trAbort = useRef<AbortController | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  // 标题树（PDF 书签目录）与双栏联动滚动
+  // 标题树（PDF 书签目录 / 无书签时的启发式推断）与双栏联动滚动
   const [toc, setToc] = useState<TocItem[]>([]);
   const [syncScroll, setSyncScroll] = useState(true);
+  // 细粒度解析结果：文献元信息（标题/作者/机构/摘要）+ 结构化信号（表格/图表/公式/参考文献/附录）
+  const [meta, setMeta] = useState<DocMeta>({});
+  const [structure, setStructure] = useState<DocStructure>({});
+  const [metaBusy, setMetaBusy] = useState(false);
+  const [metaMsg, setMetaMsg] = useState("");
   const origColRef = useRef<HTMLDivElement | null>(null);
   const trColRef = useRef<HTMLDivElement | null>(null);
   const syncLock = useRef<{ src: "L" | "R" | null; until: number }>({ src: null, until: 0 });
@@ -105,6 +134,17 @@ export default function CanvasPane(p: Props) {
   const [chartName, setChartName] = useState("");
   const [chartRes, setChartRes] = useState<CsvChartResult | null>(null);
   const [tikzCopied, setTikzCopied] = useState(false);
+  const [zoomImg, setZoomImg] = useState<{ src: string; label: string; page: number } | null>(null);
+
+  /* 大图弹层：Esc 关闭 */
+  useEffect(() => {
+    if (!zoomImg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoomImg(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoomImg]);
   const curText = textByPage[cur];
 
   const noteRefStart = useCallback((list: { page: number; text: string }[]) => {
@@ -135,6 +175,8 @@ export default function CanvasPane(p: Props) {
     if (!doc) {
       setPageNums([]);
       setToc([]);
+      setMeta({});
+      setStructure({});
       setTextByPage({});
       setTrByPage({});
       setCur(0);
@@ -144,16 +186,24 @@ export default function CanvasPane(p: Props) {
     let alive = true;
     setMsg("");
     setToc([]);
+    setMeta({});
+    setStructure({});
+    setMetaMsg("");
     setTextByPage({});
     setTrByPage({});
     setRefHl(null);
     refStartPageRef.current = null;
     // 从引用 chip 直接打开 Canvas 时：直接把目标页一起拉回，避免「首两页」响应覆盖目标页
+    const applyInfo = (r: Awaited<ReturnType<typeof fetchDocPages>>) => {
+      if (r.toc && r.toc.length) setToc(r.toc);
+      if (r.meta && Object.keys(r.meta).length) setMeta(r.meta);
+      if (r.structure) setStructure(r.structure);
+    };
     fetchDocPages(doc, focusRef.current != null ? [focusRef.current] : [], 2)
       .then((r) => {
         if (!alive) return;
         setPageNums(r.page_numbers);
-        if (r.toc && r.toc.length) setToc(r.toc);
+        applyInfo(r);
         noteRefStart(r.pages);
         const m: Record<number, string> = {};
         r.pages.forEach((x) => (m[x.page] = x.text));
@@ -161,8 +211,17 @@ export default function CanvasPane(p: Props) {
         setCur(focusRef.current ?? r.pages[0]?.page ?? r.page_numbers[0] ?? 0);
       })
       .catch((e) => alive && setMsg(String(e?.message || e)));
+    // 新上传文献的元信息由后台任务提取，约 3 秒后再补拉一次（拿不到则保留空，可点卡片内「重新解析」）
+    const infoTimer = setTimeout(() => {
+      fetchDocPages(doc, [], 1)
+        .then((r) => {
+          if (alive) applyInfo(r);
+        })
+        .catch(() => undefined);
+    }, 3500);
     return () => {
       alive = false;
+      clearTimeout(infoTimer);
     };
   }, [open, doc, noteRefStart]);
 
@@ -680,6 +739,28 @@ export default function CanvasPane(p: Props) {
     }
   };
 
+  // 手动补跑文献元信息解析（老文献 / 后台任务失败时用）
+  const runAnalyzeDoc = async () => {
+    if (!doc || metaBusy) return;
+    setMetaBusy(true);
+    setMetaMsg("");
+    try {
+      const r = await analyzeDoc(doc);
+      if (r.status === "success" && r.meta) setMeta(r.meta);
+      else setMetaMsg(r.message || "解析未返回内容");
+      fetchDocPages(doc, [], 1)
+        .then((x) => {
+          if (x.structure) setStructure(x.structure);
+          if (x.toc && x.toc.length) setToc(x.toc);
+        })
+        .catch(() => undefined);
+    } catch (e: any) {
+      setMetaMsg(String(e?.message || e));
+    } finally {
+      setMetaBusy(false);
+    }
+  };
+
   // 原文 token 化：普通文本原样输出，[N] 渲染为可点击引用；空白交给 pre-wrap 保留
   const tokens: Array<{ part: string; start: number; cite: number | null }> = [];
   if (curText !== undefined) {
@@ -783,6 +864,340 @@ export default function CanvasPane(p: Props) {
               {msg && (
                 <div style={{ color: "#dc2626", fontSize: 12, padding: "8px 14px 0" }}>⚠ {msg}</div>
               )}
+
+              {/* 细粒度解析：文献元信息 + 结构化元素（表格 / 图表 / 公式 / 参考文献 / 附录） */}
+              {(() => {
+                const hasMeta = !!(meta.title || meta.authors?.length || meta.abstract);
+                const tables = structure.tables || [];
+                const figCaps = structure.figure_captions || [];
+                const tabCaps = structure.table_captions || [];
+                const figPages = new Set<number>([
+                  ...(structure.figure_pages || []),
+                  ...figCaps.map((x) => x.page),
+                  ...tabCaps.map((x) => x.page),
+                ]);
+                const formulas = structure.formulas || [];
+                const formulaCount = formulas.length || structure.formula_count || 0;
+                const refs = meta.refs || [];
+                const refEntries = structure.reference_entries || [];
+                const figPagesArr = Array.from(figPages).sort((a, b) => a - b);
+                // 原页图/裁剪图地址：crop=[x0,y0,x1,y1]（0~1 归一化）时由后端按框裁剪
+                const cropSrc = (pg: number, crop?: number[]) => {
+                  const base = `${API_BASE}/doc_asset?doc=${encodeURIComponent(doc)}&page=${pg}`;
+                  return crop && crop.length === 4
+                    ? `${base}&x0=${crop[0]}&y0=${crop[1]}&x1=${crop[2]}&y1=${crop[3]}`
+                    : base;
+                };
+                const structuredTables = tables.filter((t) => !t.scanned).slice(0, 3);
+                const scannedTables = tables.filter((t) => t.scanned).slice(0, 6);
+                const hasCropFormulas = formulas.some((f) => !!(f.crop && f.crop.length === 4));
+                return (
+                  <details className="pp-parse">
+                    <summary className="pp-parse-sum">
+                      <b>📋 文献解析</b>
+                      {meta.title && <span className="pp-parse-title">{meta.title}</span>}
+                      <span className="pp-parse-chips">
+                        {toc.length > 0 && <i>标题 {toc.length}</i>}
+                        {tables.length > 0 && <i>表格 {tables.length}</i>}
+                        {figPages.size > 0 && <i>图表 {figPages.size} 页</i>}
+                        {formulaCount > 0 && <i>公式 {formulaCount}</i>}
+                        {(structure.references_start_page || 0) > 0 && (
+                          <i>参考文献 {structure.references_count ? `${structure.references_count} 条` : `P${structure.references_start_page}`}</i>
+                        )}
+                        {(structure.appendix_start_page || 0) > 0 && <i>附录 P{structure.appendix_start_page}</i>}
+                      </span>
+                    </summary>
+                    <div className="pp-parse-body">
+                      {hasMeta ? (
+                        <>
+                          {meta.title && <div><b>标题：</b>{meta.title}</div>}
+                          {!!(meta.authors && meta.authors.length) && (
+                            <div><b>作者：</b>{meta.authors.join("；")}</div>
+                          )}
+                          {!!(meta.affiliations && meta.affiliations.length) && (
+                            <div><b>机构：</b>{meta.affiliations.join("；")}</div>
+                          )}
+                          {meta.abstract && <div><b>摘要：</b>{meta.abstract}</div>}
+                        </>
+                      ) : (
+                        <div className="pp-parse-dim">
+                          {metaBusy ? "正在解析标题 / 作者 / 机构 / 摘要…" : "尚未提取文献元信息。"}
+                          {!metaBusy && (
+                            <button className="pp-mini-btn primary" onClick={runAnalyzeDoc}>
+                              解析文献信息
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {(refEntries.length > 0 || refs.length > 0) && (
+                        <details className="pp-parse-sub">
+                          <summary>
+                            {refEntries.length > 0
+                              ? `参考文献列表（完整 ${refEntries.length} 条 · 逐条可跳页`
+                              : `参考文献列表（${refs.length} 条核心条目`}
+                            {(structure.references_start_page || 0) > 0
+                              ? ` · 起始 P${structure.references_start_page}`
+                              : ""}
+                            ）
+                          </summary>
+                          {(structure.references_start_page || 0) > 0 && (
+                            <button
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              title="跳到参考文献起始页"
+                              onClick={() => jumpToToc(Number(structure.references_start_page) || 1)}
+                            >
+                              跳到参考文献页 P{structure.references_start_page} ↗
+                            </button>
+                          )}
+                          {refEntries.length > 0 ? (
+                            <ol className="pp-parse-refs pp-parse-refs-full">
+                              {refEntries.map((r, i) => (
+                                <li
+                                  key={`rfe-${r.n || i}-${i}`}
+                                  onClick={() => jumpToToc(Number(r.page) || 1)}
+                                  style={{ cursor: "pointer" }}
+                                  title={`跳到第 ${r.page} 页`}
+                                >
+                                  <span className="pp-parse-ref-n">[{r.n || i + 1}]</span> {r.text}{" "}
+                                  <span className="pp-parse-ref-pg">P{r.page}</span>
+                                </li>
+                              ))}
+                            </ol>
+                          ) : (
+                            <ol className="pp-parse-refs">
+                              {refs.map((r, i) => (
+                                <li
+                                  key={`rf-${i}`}
+                                  onClick={() => jumpToToc(Number(structure.references_start_page) || 1)}
+                                  style={{ cursor: "pointer" }}
+                                  title={`跳到参考文献页 P${structure.references_start_page || 1}`}
+                                >
+                                  {r}
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                        </details>
+                      )}
+                      <div className="pp-parse-sec">
+                        <b>结构化元素：</b>标题树 {toc.length} 条 · 表格 {tables.length} 个 · 图表题注{" "}
+                        {figCaps.length + tabCaps.length} 条 · 公式 {formulaCount} 处
+                      </div>
+                      {((structure.references_start_page || 0) > 0 || (structure.appendix_start_page || 0) > 0) && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 2 }}>
+                          {(structure.references_start_page || 0) > 0 && (
+                            <button
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              onClick={() => jumpToToc(Number(structure.references_start_page) || 1)}
+                            >
+                              参考文献 P{structure.references_start_page} ↗
+                            </button>
+                          )}
+                          {(structure.appendix_start_page || 0) > 0 && (
+                            <button
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              onClick={() => jumpToToc(Number(structure.appendix_start_page) || 1)}
+                            >
+                              附录 P{structure.appendix_start_page} ↗
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {toc.length > 0 && (
+                        <details className="pp-parse-sub">
+                          <summary>标题树（{toc.length} 条 · 一/二/三级，点击跳页）</summary>
+                          <div className="pp-parse-toc">
+                            {toc
+                              .filter((t) => t.level >= 1 && t.level <= 3)
+                              .map((t, i) => (
+                                <button
+                                  key={`tt-${t.page}-${i}`}
+                                  type="button"
+                                  className="pp-parse-toc-item"
+                                  style={{ paddingLeft: 6 + Math.max(0, (Number(t.level) || 1) - 1) * 16 }}
+                                  onClick={() => jumpToToc(Number(t.page) || 1)}
+                                >
+                                  <span className="pp-parse-toc-lv">L{Number(t.level) || 1}</span>
+                                  <span className="pp-parse-toc-title">{t.title}</span>
+                                  <span className="pp-parse-toc-pg">P{t.page}</span>
+                                </button>
+                              ))}
+                          </div>
+                        </details>
+                      )}
+                      {structuredTables.map((tb, i) => {
+                        const rows = (tb.preview || []).slice(0, 3);
+                        const ncol = Math.max(1, ...rows.map((r) => (r || []).length));
+                        return (
+                          <div key={`tb-${tb.page}-${i}`} className="pp-parse-tb">
+                            <button
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              title="跳到第 {tb.page} 页"
+                              onClick={() => jumpToToc(Number(tb.page) || 1)}
+                            >
+                              表 P{tb.page} · {tb.rows}×{tb.cols}（预览前 3 行 · 点击跳页）
+                            </button>
+                            <div className="pp-parse-tbwrap">
+                              <table className="pp-parse-table">
+                                <tbody>
+                                  {rows.map((row, ri) => (
+                                    <tr key={ri}>
+                                      {Array.from({ length: ncol }).map((_, ci) => (
+                                        <td key={ci}>{(row || [])[ci] || ""}</td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {scannedTables.map((tb, i) => {
+                        const pg = Number(tb.page) || 1;
+                        const src = cropSrc(pg, tb.crop);
+                        return (
+                          <div key={`tbs-${tb.page}-${i}`} className="pp-parse-tb">
+                            <button
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              title={`跳到第 ${pg} 页`}
+                              onClick={() => jumpToToc(pg)}
+                            >
+                              表 P{pg} · 扫描件原页裁剪（点图看大图 · 点击跳页）
+                            </button>
+                            <figure className="pp-parse-fig pp-parse-cropfig">
+                              <img
+                                src={src}
+                                alt={`第 ${pg} 页表格原页裁剪`}
+                                loading="lazy"
+                                title="点击看大图"
+                                onClick={() =>
+                                  setZoomImg({ src, label: `P${pg} ${tb.label || ""}`.trim(), page: pg })
+                                }
+                                onError={(e) => {
+                                  e.currentTarget.style.display = "none";
+                                }}
+                              />
+                              <figcaption>
+                                <button className="pp-link-btn" onClick={() => jumpToToc(pg)}>
+                                  P{pg}
+                                </button>
+                                {tb.label || "扫描件表格"}
+                              </figcaption>
+                            </figure>
+                          </div>
+                        );
+                      })}
+                      {tables.length === 0 && figCaps.length + tabCaps.length > 0 && (
+                        <div className="pp-parse-caps">
+                          {[...tabCaps, ...figCaps].slice(0, 12).map((c, i) => (
+                            <button
+                              key={`cap-${i}`}
+                              type="button"
+                              className="pp-parse-tag pp-parse-tag-btn"
+                              title={`跳到第 ${c.page} 页`}
+                              onClick={() => jumpToToc(Number(c.page) || 1)}
+                            >
+                              P{c.page} {c.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {figPagesArr.length > 0 && (
+                        <div className="pp-parse-sec">
+                          <b>图表原页：</b>
+                          <span style={{ color: "#8a93a3" }}>
+                            （重传/新上传的文献会生成页面预览图；点图看大图，点页码跳转）
+                          </span>
+                          <div className="pp-parse-figs">
+                            {figPagesArr.slice(0, 6).map((pg) => {
+                              const cap = [...figCaps, ...tabCaps].find((c) => c.page === pg);
+                              const src = `${API_BASE}/doc_asset?doc=${encodeURIComponent(doc)}&page=${pg}`;
+                              const capLabel = cap ? cap.label : "";
+                              return (
+                                <figure key={`fg-${pg}`} className="pp-parse-fig">
+                                  <img
+                                    src={src}
+                                    alt={`第 ${pg} 页图表`}
+                                    loading="lazy"
+                                    title="点击看大图"
+                                    onClick={() => setZoomImg({ src, label: `P${pg} ${capLabel}`.trim(), page: pg })}
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = "none";
+                                    }}
+                                  />
+                                  <figcaption>
+                                    <button className="pp-link-btn" onClick={() => jumpToToc(pg)}>
+                                      P{pg}
+                                    </button>
+                                    {cap ? cap.label : ""}
+                                  </figcaption>
+                                </figure>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {formulas.length > 0 && (
+                        <div className="pp-parse-sec">
+                          <b>公式（{hasCropFormulas ? "扫描件原页裁剪" : "LaTeX"}）：</b>
+                          <span style={{ color: "#8a93a3" }}>
+                            {hasCropFormulas
+                              ? "扫描件公式 OCR 文本不可靠，直接展示原页裁剪图（点图看大图）"
+                              : formulas.some((f) => f.latex)
+                              ? "已由模型转写为 LaTeX 并渲染"
+                              : "未转写时显示原文提取行，点「解析文献信息」可补跑 LaTeX 转写"}
+                          </span>
+                          <div className="pp-parse-formulas">
+                            {formulas.map((f, i) => {
+                              const pg = Number(f.page) || 1;
+                              const hasCrop = !!(f.crop && f.crop.length === 4);
+                              const src = hasCrop ? cropSrc(pg, f.crop) : "";
+                              return (
+                                <div key={`fm-${f.page}-${i}`} className="pp-parse-fm">
+                                  <button
+                                    type="button"
+                                    className="pp-parse-tag pp-parse-tag-btn"
+                                    title={`跳到第 ${pg} 页`}
+                                    onClick={() => jumpToToc(pg)}
+                                  >
+                                    P{pg} ↗
+                                  </button>
+                                  {hasCrop ? (
+                                    <img
+                                      className="pp-parse-fmimg"
+                                      src={src}
+                                      alt={`第 ${pg} 页公式原页裁剪`}
+                                      loading="lazy"
+                                      title="点击看大图"
+                                      onClick={() =>
+                                        setZoomImg({ src, label: `P${pg} 公式原页裁剪`, page: pg })
+                                      }
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = "none";
+                                      }}
+                                    />
+                                  ) : f.latex ? (
+                                    <Tex tex={f.latex} />
+                                  ) : (
+                                    <code className="pp-tex-raw">{f.raw}</code>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                      {metaMsg && <div className="pp-parse-err">⚠ {metaMsg}</div>}
+                    </div>
+                  </details>
+                );
+              })()}
 
               <div className="pp-reader" onMouseUp={handleMouseUp}>
                 <div
@@ -1067,6 +1482,31 @@ export default function CanvasPane(p: Props) {
               {popupLoading ? "正在处理…" : popupResult}
             </div>
           )}
+        </div>
+      )}
+
+      {zoomImg && (
+        <div className="pp-lightbox" title="点击空白处关闭" onClick={() => setZoomImg(null)}>
+          <div className="pp-lightbox-in" onClick={(e) => e.stopPropagation()}>
+            <img className="pp-lightbox-img" src={zoomImg.src} alt={zoomImg.label} />
+            <div className="pp-lightbox-bar">
+              <span className="pp-lightbox-label">{zoomImg.label}</span>
+              <button
+                type="button"
+                className="pp-link-btn"
+                onClick={() => {
+                  const pg = zoomImg.page;
+                  setZoomImg(null);
+                  jumpToToc(pg);
+                }}
+              >
+                跳到 P{zoomImg.page} ↗
+              </button>
+              <button type="button" className="pp-parse-tag pp-parse-tag-btn" onClick={() => setZoomImg(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </aside>

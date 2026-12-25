@@ -116,19 +116,6 @@ export default function ToolsPane({ doc, docs }: Props) {
   const [dedupText, setDedupText] = useState("");
   const [dedupErr, setDedupErr] = useState("");
 
-  /* 文件名主体相同、仅版本号不同（如 xxxv1 与 xxxv7）时给出同源提示 */
-  const versionHint = (() => {
-    if (!file1 || !file2 || file1.name === file2.name) return "";
-    const base = (n: string) =>
-      n
-        .replace(/\.[^.]+$/, "")
-        .replace(/[\s_-]*v\d+$/i, "")
-        .toLowerCase()
-        .trim();
-    const a = base(file1.name);
-    return a && a === base(file2.name) ? "疑似同一论文的不同版本" : "";
-  })();
-
   const runDedup = async (action: "dedup" | "diff") => {
     if (dedupBusy) return;
     if (!file1 || !file2) {
@@ -142,11 +129,14 @@ export default function ToolsPane({ doc, docs }: Props) {
       const t1 = await parseOnly(file1);
       const t2 = await parseOnly(file2);
       if (action === "dedup") {
-        const r = await checkDedup(t1, t2);
+        const r = await checkDedup(t1, t2, file1.name, file2.name);
         const sim = r.similarity ?? "?";
-        const verdict = r.is_duplicate ? "达到重复阈值" : "未达重复阈值";
-        const source = versionHint ? `，${versionHint}` : "";
-        setDedupText(`相似度 ${sim}%（${verdict}${source}）\n\n${r.message || ""}`);
+        const verdict = r.same_source
+          ? "同一论文的不同版本，同源直接判重"
+          : r.is_duplicate
+            ? "达到重复阈值"
+            : "未达重复阈值";
+        setDedupText(`相似度 ${sim}%（${verdict}）\n\n${r.message || ""}`);
       } else {
         const r = await diffDocs(t1, t2);
         if (r.error) throw new Error(r.error);

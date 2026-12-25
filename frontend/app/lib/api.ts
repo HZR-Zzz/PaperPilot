@@ -61,7 +61,8 @@ export async function uploadBatch(files: File[], force = false): Promise<UploadR
   const res = await fetch(`${API_BASE}/upload_batch`, { method: "POST", body: fd });
   if (!res.ok) throw new Error(`上传失败：${await errText(res)}`);
   const data = (await res.json()) as UploadResult;
-  if (data.status === "all_failed") {
+  // 全是重复文件时后端可能返回 all_failed，但需要交给页面弹窗确认，不能在这里抛错
+  if (data.status === "all_failed" && !(data.results || []).some((r) => r?.status === "duplicate")) {
     const m = (data.results || []).map((r) => r?.message).filter(Boolean).join("；");
     throw new Error(m || "全部上传失败");
   }
@@ -75,6 +76,20 @@ export async function deleteDoc(name: string): Promise<void> {
   if (!res.ok) throw new Error(`删除失败：${await errText(res)}`);
 }
 
+export async function renameDoc(
+  oldName: string,
+  newName: string
+): Promise<{ status?: string; message?: string; old?: string; new?: string }> {
+  const fd = new FormData();
+  fd.append("old", oldName);
+  fd.append("new", newName);
+  const res = await fetch(`${API_BASE}/rename_doc`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`重命名失败：${await errText(res)}`);
+  const data = await res.json();
+  if (data?.status === "error") throw new Error(String(data.message || "重命名失败"));
+  return data;
+}
+
 export interface DocPage {
   page: number;
   text: string;
@@ -86,15 +101,70 @@ export interface TocItem {
   page: number;
 }
 
+export interface DocMeta {
+  title?: string;
+  authors?: string[];
+  affiliations?: string[];
+  abstract?: string;
+  refs_count?: number;
+  refs?: string[];
+}
+
+export interface DocTable {
+  page: number;
+  rows: number;
+  cols: number;
+  preview?: string[][];
+  scanned?: boolean;
+  label?: string;
+  crop?: number[];
+}
+
+export interface FormulaItem {
+  page: number;
+  raw: string;
+  latex?: string;
+  scanned?: boolean;
+  crop?: number[];
+}
+
+export interface RefEntry {
+  n?: string;
+  text: string;
+  page: number;
+}
+
+export interface DocStructure {
+  tables?: DocTable[];
+  table_captions?: { page: number; label: string }[];
+  figure_captions?: { page: number; label: string }[];
+  figure_pages?: number[];
+  formula_pages?: number[];
+  formula_count?: number;
+  formulas?: FormulaItem[];
+  references_start_page?: number;
+  references_count?: number;
+  reference_entries?: RefEntry[];
+  appendix_start_page?: number;
+}
+
 export async function fetchDocPages(
   doc: string,
   pages: number[] = [],
   firstN = 2
-): Promise<{ page_numbers: number[]; pages: DocPage[]; toc: TocItem[] }> {
+): Promise<{
+  page_numbers: number[];
+  pages: DocPage[];
+  toc: TocItem[];
+  meta: DocMeta;
+  structure: DocStructure;
+}> {
   const data = await postJson<{
     page_numbers?: number[];
     pages?: DocPage[];
     toc?: TocItem[];
+    meta?: DocMeta;
+    structure?: DocStructure;
     error?: string;
   }>("/doc_pages", { doc, pages, first_n: firstN });
   if (data.error) throw new Error(data.error);
@@ -102,7 +172,17 @@ export async function fetchDocPages(
     page_numbers: data.page_numbers || [],
     pages: data.pages || [],
     toc: data.toc || [],
+    meta: data.meta || {},
+    structure: data.structure || {},
   };
+}
+
+export async function analyzeDoc(doc: string): Promise<{ status?: string; meta?: DocMeta; message?: string }> {
+  const fd = new FormData();
+  fd.append("doc", doc);
+  const res = await fetch(`${API_BASE}/doc_analyze`, { method: "POST", body: fd });
+  if (!res.ok) throw new Error(`解析失败：${await errText(res)}`);
+  return (await res.json()) as { status?: string; meta?: DocMeta; message?: string };
 }
 
 export interface CsvChartResult {
@@ -301,19 +381,105 @@ export async function parseOnly(file: File): Promise<string> {
 export interface DedupResult {
   similarity?: number;
   is_duplicate?: boolean;
+  same_source?: boolean;
   message?: string;
   error?: string;
 }
 
-export async function checkDedup(text1: string, text2: string): Promise<DedupResult> {
+export async function checkDedup(
+  text1: string,
+  text2: string,
+  name1 = "",
+  name2 = ""
+): Promise<DedupResult> {
   const fd = new FormData();
   fd.append("text1", text1);
   fd.append("text2", text2);
+  fd.append("name1", name1);
+  fd.append("name2", name2);
   const res = await fetch(`${API_BASE}/dedup`, { method: "POST", body: fd });
   if (!res.ok) throw new Error(`查重失败：${await errText(res)}`);
   const data = (await res.json()) as DedupResult;
   if (data.error) throw new Error(data.error);
   return data;
+}
+
+/* ------------------------------------------------------------------ */
+/* 跨对话记忆 M1：/memory/candidates、/memory/consent、/memory/attached */
+/* ------------------------------------------------------------------ */
+export interface MemoryCandidate {
+  id: string;
+  conv_id: string;
+  title: string;
+  bucket?: string;
+  updated_at?: number;
+  summary: string;
+  summary_head: string;
+  facts?: string[];
+  decisions?: string[];
+  todos?: string[];
+  preferences?: string[];
+  turn_count?: number;
+}
+
+export interface MemoryAttachState {
+  ok?: boolean;
+  asked?: boolean;
+  attached?: boolean;
+  accepted?: boolean;
+  count: number;
+  text: string;
+  source_ids?: string[];
+  message?: string;
+}
+
+export async function getMemoryCandidates(bucket: string, excludeConv = ""): Promise<MemoryCandidate[]> {
+  const qs = new URLSearchParams({ bucket, exclude_conv: excludeConv });
+  const res = await fetch(`${API_BASE}/memory/candidates?${qs.toString()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`/memory/candidates 失败：${await errText(res)}`);
+  const data = (await res.json()) as { pending?: MemoryCandidate[] };
+  return Array.isArray(data.pending) ? data.pending : [];
+}
+
+export async function postMemoryConsent(body: {
+  conversation_id: string;
+  bucket: string;
+  source_ids: string[];
+  accept: boolean;
+}): Promise<MemoryAttachState> {
+  const res = await fetch(`${API_BASE}/memory/consent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`/memory/consent 失败：${await errText(res)}`);
+  return (await res.json()) as MemoryAttachState;
+}
+
+export async function getMemoryAttached(conversationId: string): Promise<MemoryAttachState> {
+  const qs = new URLSearchParams({ conversation_id: conversationId });
+  const res = await fetch(`${API_BASE}/memory/attached?${qs.toString()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`/memory/attached 失败：${await errText(res)}`);
+  return (await res.json()) as MemoryAttachState;
+}
+
+export async function deleteMemorySummary(conversationId: string): Promise<{ ok?: boolean; removed?: boolean }> {
+  const res = await fetch(`${API_BASE}/memory/summary/${encodeURIComponent(conversationId)}`, {
+    method: "DELETE",
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`删除记忆失败：${await errText(res)}`);
+  return res.json();
+}
+
+export async function deleteMemoryConversation(conversationId: string): Promise<{ ok?: boolean; removed?: string[] }> {
+  const res = await fetch(`${API_BASE}/memory/conversation/${encodeURIComponent(conversationId)}`, {
+    method: "DELETE",
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`删除会话记忆失败：${await errText(res)}`);
+  return res.json();
 }
 
 export async function diffDocs(

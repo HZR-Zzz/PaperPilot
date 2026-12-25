@@ -37,18 +37,25 @@ export const CSS = `
 .pp-new-btn:hover{border-color:${C.accent};background:#f3f6ff}
 .pp-side-scroll{flex:1;overflow-y:auto;padding:0 8px 8px}
 .pp-section{font-size:11px;color:${C.dim};padding:10px 8px 5px;letter-spacing:.5px;display:flex;justify-content:space-between;align-items:center}
-.pp-conv{padding:7px 9px;border-radius:8px;color:${C.sub};font-size:13px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px}
+.pp-conv{display:flex;align-items:center;gap:4px;padding:7px 9px;border-radius:8px;color:${C.sub};font-size:13px;cursor:pointer;margin-bottom:2px}
 .pp-conv:hover{background:${C.hover};color:${C.text}}
 .pp-conv.active{background:#e8efff;color:#2f54eb;font-weight:600}
+.pp-conv-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pp-conv-del{opacity:0;background:transparent;border:none;color:${C.dim};cursor:pointer;font-size:14px;line-height:1;padding:0 3px;flex-shrink:0}
+.pp-conv:hover .pp-conv-del{opacity:1}
+.pp-conv-del:hover{color:${C.red}}
+.pp-section-act{color:${C.dim};font-size:11px;cursor:pointer;letter-spacing:0}
+.pp-section-act:hover{color:${C.red}}
 .pp-doc{display:flex;align-items:center;gap:6px;padding:6px 6px 6px 4px;border-radius:8px;font-size:12.5px}
 .pp-doc:hover{background:${C.hover}}
 .pp-doc.active{background:#e8efff}
 .pp-doc input[type=checkbox]{accent-color:${C.accent};cursor:pointer;flex-shrink:0;margin:0}
 .pp-doc-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${C.sub};cursor:pointer}
 .pp-doc.active .pp-doc-name{color:#2f54eb;font-weight:600}
-.pp-doc-del{opacity:0;background:transparent;border:none;color:${C.dim};cursor:pointer;font-size:13px;padding:0 3px}
-.pp-doc:hover .pp-doc-del{opacity:1}
+.pp-doc-del,.pp-doc-edit{opacity:0;background:transparent;border:none;color:${C.dim};cursor:pointer;font-size:13px;padding:0 3px}
+.pp-doc:hover .pp-doc-del,.pp-doc:hover .pp-doc-edit{opacity:1}
 .pp-doc-del:hover{color:${C.red}}
+.pp-doc-edit:hover{color:#2f54eb}
 .pp-side-foot{padding:8px 10px;border-top:1px solid ${C.border}}
 .pp-upload-label{display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 10px;border-radius:10px;border:1px dashed #c8d3e6;color:${C.sub};font-size:12.5px;cursor:pointer;background:#ffffff}
 .pp-upload-label:hover{border-color:${C.accent};color:#2f54eb;background:#f5f8ff}
@@ -86,6 +93,11 @@ export const CSS = `
 .pp-composer{max-width:780px;margin:0 auto;border:1px solid #dfe6f3;background:#ffffff;border-radius:18px;padding:10px 10px 8px 14px;box-shadow:0 8px 28px rgba(15,23,42,.08)}
 .pp-composer:focus-within{border-color:#9fb4ff;box-shadow:0 8px 28px rgba(77,107,254,.12)}
 .pp-attach-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.pp-quick-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 0 6px}
+.pp-quick-label{font-size:11px;color:#8a94a6}
+.pp-quick{padding:3px 10px;border-radius:999px;border:1px solid #dfe6f3;background:#f7f9fc;color:#334155;font-size:12px;cursor:pointer;white-space:nowrap;line-height:1.5}
+.pp-quick:hover:not(:disabled){border-color:#9fb4ff;color:#2f54eb;background:#f0f4ff}
+.pp-quick:disabled{opacity:.5;cursor:not-allowed}
 .pp-chip{display:inline-flex;align-items:center;gap:5px;max-width:220px;padding:2px 8px;border-radius:999px;background:${C.accentSoft};border:1px solid #cfdcff;color:#2f54eb;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pp-chip button{background:transparent;border:none;color:#7f95e8;cursor:pointer;padding:0;font-size:12px}
 .pp-input-row{display:flex;align-items:flex-end;gap:8px}
@@ -247,6 +259,80 @@ export const CSS = `
 @keyframes pp-bounce{0%,80%,100%{transform:scale(.6);opacity:.5}40%{transform:scale(1);opacity:1}}
 .pp-spin{display:inline-block;width:12px;height:12px;border:2px solid #d5dce8;border-top-color:${C.accent};border-radius:50%;animation:pp-rot .8s linear infinite;vertical-align:-2px}
 @keyframes pp-rot{to{transform:rotate(360deg)}}
+
+/* ---------- 细粒度解析卡片（元信息 + 结构化元素） ---------- */
+.pp-parse{flex-shrink:0;margin:6px 14px 0;border:1px solid #e3e9f5;border-radius:10px;background:#fafbff;font-size:12.5px;color:#33415c}
+.pp-parse-sum{display:flex;align-items:center;gap:8px;padding:6px 10px;cursor:pointer;list-style:none;white-space:nowrap;overflow:hidden}
+.pp-parse-sum::-webkit-details-marker{display:none}
+.pp-parse-sum::before{content:"▸";color:#8a93a3;flex-shrink:0}
+.pp-parse[open] .pp-parse-sum::before{content:"▾"}
+.pp-parse-sum b{color:#1f2a44;flex-shrink:0}
+.pp-parse-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;max-width:46%}
+.pp-parse-chips{display:inline-flex;gap:5px;margin-left:auto;flex-wrap:nowrap;overflow:hidden}
+.pp-parse-chips i{font-style:normal;background:#eef3ff;color:#4d6bfe;border-radius:999px;padding:1px 7px;font-size:11.5px;flex-shrink:0}
+.pp-parse-body{padding:8px 12px 10px;border-top:1px dashed #e3e9f5;display:flex;flex-direction:column;gap:3px;line-height:1.6;max-height:460px;overflow-y:auto}
+.pp-parse-body b{color:#1f2a44}
+.pp-parse-dim{color:#8a93a3;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pp-parse-sec{margin-top:3px;padding-top:5px;border-top:1px dashed #e9eef8;color:#44506a}
+.pp-parse-tb{margin-top:4px;background:#fff;border:1px solid #e8edf7;border-radius:8px;padding:5px 8px}
+.pp-parse-tag{display:inline-block;background:#eef3ff;color:#3558d6;border-radius:6px;padding:1px 6px;margin:2px 4px 2px 0;font-size:11.5px}
+.pp-parse-tr{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:#4a5568;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pp-parse-caps{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px}
+.pp-parse-toc{margin:4px 0 2px;max-height:180px;overflow-y:auto;border:1px solid #e8edf7;border-radius:8px;background:#fff;padding:3px}
+.pp-parse-toc-item{display:flex;align-items:baseline;gap:6px;width:100%;text-align:left;background:transparent;border:none;cursor:pointer;font-size:11.8px;line-height:1.75;color:#33415c;padding:1px 6px;border-radius:4px}
+.pp-parse-toc-item:hover{background:#eef3ff;color:#2f54eb}
+.pp-parse-toc-lv{flex-shrink:0;font-size:10px;color:#8a93a3;font-family:ui-monospace,Menlo,Consolas,monospace}
+.pp-parse-toc-title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pp-parse-toc-pg{flex-shrink:0;color:#8a93a3;font-size:10.8px}
+.pp-parse-tag-btn{border:none;cursor:pointer;font-family:inherit}
+.pp-parse-tag-btn:hover{background:#dbe6ff;text-decoration:underline}
+.pp-parse-tbwrap{overflow-x:auto;margin-top:4px}
+.pp-parse-table{border-collapse:collapse;font-size:11.2px;color:#3f4a5c;min-width:60%}
+.pp-parse-table td{border:1px solid #e3e9f5;padding:2px 6px;vertical-align:top;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:#fff}
+.pp-parse-err{color:#dc2626}
+.pp-parse-sub{margin-top:3px}
+.pp-parse-sub>summary{cursor:pointer;color:#3558d6;font-weight:600}
+.pp-parse-refs{margin:4px 0 0;padding-left:20px;max-height:110px;overflow-y:auto;font-size:11.8px;color:#4a5568;line-height:1.65}
+.pp-parse-refs li{margin-bottom:2px}
+.pp-parse-refs-full{max-height:260px;overflow-y:auto}
+.pp-parse-refs-full li{padding:2px 0;border-bottom:1px dashed #eef2fa}
+.pp-parse-ref-n{color:#3558d6;font-weight:600}
+.pp-parse-ref-pg{color:#8a93a3;font-size:11px;margin-left:4px}
+.pp-parse-figs{display:flex;gap:8px;overflow-x:auto;padding:4px 0 2px}
+.pp-parse-fig{flex:0 0 150px;margin:0;background:#fff;border:1px solid #e8edf7;border-radius:8px;padding:4px;display:flex;flex-direction:column;gap:3px}
+.pp-parse-fig img{width:100%;max-height:150px;object-fit:contain;background:#f7f9fc;border-radius:5px;cursor:zoom-in}
+.pp-parse-fig figcaption{font-size:10.8px;color:#5b667a;line-height:1.35;max-height:44px;overflow:hidden}
+.pp-parse-cropfig{flex:0 0 230px;width:230px}
+.pp-parse-cropfig img{max-height:230px}
+.pp-parse-fmimg{max-width:280px;max-height:92px;object-fit:contain;background:#f7f9fc;border:1px solid #e8edf7;border-radius:5px;cursor:zoom-in}
+.pp-lightbox{position:fixed;inset:0;z-index:2000;background:rgba(15,23,42,.62);display:flex;align-items:center;justify-content:center;padding:20px}
+.pp-lightbox-in{background:#fff;border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px;max-width:94vw;max-height:94vh;box-shadow:0 20px 60px rgba(15,23,42,.35)}
+.pp-lightbox-img{display:block;max-width:calc(94vw - 20px);max-height:calc(94vh - 66px);object-fit:contain;border-radius:6px;background:#f7f9fc}
+.pp-lightbox-bar{display:flex;align-items:center;gap:8px;font-size:12px;color:#3a4356}
+.pp-lightbox-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pp-parse-fm{display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px dashed #eef2fa;overflow-x:auto}
+.pp-parse-fm:last-child{border-bottom:none}
+.pp-tex{font-size:12.5px}
+.pp-tex-raw{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:#3f4a5c;white-space:pre-wrap}
+.pp-link-btn{background:transparent;border:none;padding:0;margin-right:3px;color:#2f54eb;font-size:10.8px;font-weight:600;cursor:pointer;text-decoration:underline}
+
+/* ---------- 跨对话记忆 M1：同意卡 + 记忆角标 ---------- */
+.pp-memcard{margin:2px 0 14px;padding:12px 14px;border:1px solid #dbe4fb;background:#f6f9ff;border-radius:12px;display:flex;flex-direction:column;gap:8px}
+.pp-memcard-head{font-weight:600;color:#1f2a44;font-size:13.5px}
+.pp-memcard-sub{font-size:12px;color:${C.sub};line-height:1.5}
+.pp-memcard-item{display:flex;align-items:center;gap:8px;padding:6px 8px;background:#fff;border:1px solid ${C.border};border-radius:8px;font-size:12.5px;cursor:pointer}
+.pp-memcard-item input{accent-color:${C.accent};flex-shrink:0}
+.pp-memcard-title{font-weight:600;color:#1f2a44;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:42%}
+.pp-memcard-dim{color:${C.sub};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.pp-memcard-actions{display:flex;gap:8px;flex-wrap:wrap}
+.pp-membtn{padding:6px 12px;border-radius:8px;border:1px solid #dfe6f3;background:#fff;color:#33415c;font-size:12.5px;cursor:pointer}
+.pp-membtn:hover{border-color:${C.accent};color:#2f54eb}
+.pp-membtn.primary{background:${C.accent};border-color:${C.accent};color:#fff}
+.pp-membtn.primary:hover{background:#3b5bf0;color:#fff}
+.pp-membtn.primary:disabled{opacity:.5;cursor:not-allowed}
+.pp-membar{margin:0 0 10px;padding:6px 10px;border:1px solid #dbe4fb;background:#f6f9ff;border-radius:8px;font-size:12px;color:#3558d6}
+.pp-membar summary{cursor:pointer;font-size:11.5px;color:#2f54eb;outline:none}
+.pp-membar pre{margin:4px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;color:#44506a;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 
 @media (max-width:980px){
   .pp-side{position:absolute;z-index:30;height:100%}
