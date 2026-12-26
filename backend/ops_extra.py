@@ -460,6 +460,7 @@ class TranslateStreamReq(BaseModel):
     doc: str = ""
     pages: List[int] = []
     text: str = ""          # 可选：直接翻译一段文本（划词/单段落），优先于 doc
+    all: bool = False       # 整篇翻译：翻译该文献全部页（受 translate_max_pages 上限保护）
 
 
 def _page_job_list(deps: Dict[str, Any], req: TranslateStreamReq):
@@ -475,7 +476,7 @@ def _page_job_list(deps: Dict[str, Any], req: TranslateStreamReq):
         raise ValueError("未找到该文献的文本块，请确认已入库")
     wanted = [int(p) for p in (req.pages or [])]
     if not wanted:
-        wanted = sorted(paras_all.keys())[:1]
+        wanted = sorted(paras_all.keys()) if req.all else sorted(paras_all.keys())[:1]
     wanted = wanted[:cap]
     jobs = []
     for p in wanted:

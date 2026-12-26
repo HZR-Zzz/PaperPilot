@@ -13,7 +13,8 @@ import asyncio
 import difflib
 import time
 from datetime import datetime
-from typing import List
+from typing import Any, Dict, List
+import threading
 
 import fitz
 import chromadb
@@ -219,6 +220,39 @@ def _pages_map_from_collection(doc: str) -> dict:
         except (TypeError, ValueError):
             continue
         out.setdefault(pg, []).append(str(t or ""))
+    return out
+
+
+def _pdf_ref_pages_map(contents: bytes, start: int, end: int = 0) -> dict:
+    """用 PyMuPDF 按页取原文供参考文献逐条抽取使用（start 为参考文献起始页，end>0 时只取到 end 页）。
+    双栏页面按“先左栏、再右栏”的阅读顺序拼接（按文本块中心 x 分栏），避免 sort=True 把两栏
+    逐行交错导致条目粘连、条数骤减；单栏页面按 (y, x) 顺序拼接。"""
+    out: dict = {}
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(stream=contents, filetype="pdf")
+        last = min(len(doc), int(end) if end else len(doc))
+        for pno in range(max(1, int(start)), last + 1):
+            page = doc[pno - 1]
+            blocks = [b for b in page.get_text("blocks") if len(b) >= 5 and str(b[4]).strip()]
+            if not blocks:
+                continue
+            w = page.rect.width or 1.0
+            mid = w / 2.0
+            narrow = [b for b in blocks if (b[2] - b[0]) < 0.55 * w]
+            left = [b for b in blocks if (b[0] + b[2]) / 2.0 < mid]
+            right = [b for b in blocks if (b[0] + b[2]) / 2.0 >= mid]
+            two_col = len(left) >= 3 and len(right) >= 3 and len(narrow) >= 0.7 * len(blocks)
+            if two_col:
+                blocks.sort(key=lambda b: (0 if (b[0] + b[2]) / 2.0 < mid else 1, round(b[1], 1), b[0]))
+            else:
+                blocks.sort(key=lambda b: (round(b[1], 1), b[0]))
+            t = "\n".join(str(b[4]).strip() for b in blocks if str(b[4]).strip())
+            if t.strip():
+                out[pno] = [t]
+        doc.close()
+    except Exception as e:
+        print(f"⚠️ PDF 页文本读取失败（参考文献抽取）: {e}")
     return out
 
 
@@ -850,8 +884,14 @@ def _parse_pdf_bytes(contents: bytes, filename: str, save_assets: bool = False):
             continue
 
         # ---- 结构化解析：文本行信号（图表题注/公式/参考文献/附录）----
+        # 用 sort=True 的按版面顺序重建的行：原始 get_text() 会把分式/上下标拆散到行尾碎片，
+        # 导致公式只剩半截（如 softmax(QKT 与分母 √dk 分家）
         try:
-            for ln in page_text.splitlines():
+            try:
+                scan_text = page.get_text("text", sort=True) or page_text
+            except Exception:
+                scan_text = page_text
+            for ln in scan_text.splitlines():
                 scanner.add_line(page_num, ln)
         except Exception:
             pass
@@ -919,7 +959,8 @@ def extract_title_and_refs(text: str) -> dict:
 
     rmin, rmax = CONFIG["meta_refs_min"], CONFIG["meta_refs_max"]
     prompt = f"""你是学术文献解析器。根据下面的论文开头与参考文献片段，返回严格 JSON：
-{{"paper_title": "完整标题", "authors": ["作者姓名，保留原文拼写，按出现顺序，最多10个"], "affiliations": ["作者机构，保留原文，最多5个"], "abstract": "用中文概括摘要，120字以内", "refs": ["作者 (年份) 标题核心词", "..."]}}
+{{"paper_title": "完整标题", "authors": ["作者姓名，保留原文拼写，按出现顺序，最多10个"], "affiliations": ["作者机构，保留原文，最多8个"], "abstract": "用中文概括摘要，120字以内", "refs": ["作者 (年份) 标题核心词", "..."]}}
+affiliations 必须把开头出现的所有不同机构都列出（含只出现一次的机构，如 University of Toronto），按原文顺序去重，不要只挑出现次数多的机构。
 refs 提取 {rmin}-{rmax} 篇核心参考文献，格式如 "Vaswani (2017) Attention"。无法确定的字段返回空字符串或空数组。
 只输出 JSON，无任何解释。
 
@@ -950,7 +991,7 @@ refs 提取 {rmin}-{rmax} 篇核心参考文献，格式如 "Vaswani (2017) Atte
         return {
             "paper_title": title.strip() if isinstance(title, str) else "",
             "authors": _str_list(data.get("authors"), 10),
-            "affiliations": _str_list(data.get("affiliations"), 5),
+            "affiliations": _str_list(data.get("affiliations"), 8),
             "abstract": abstract.strip()[:600] if isinstance(abstract, str) else "",
             "refs": _str_list(data.get("refs"), 20),
         }
@@ -974,11 +1015,94 @@ _FORMULA_LATEX_PROMPT = """你是学术论文排版助手。下面是从论文 P
 1. 只输出 JSON：{"items":[{"i":1,"latex":"..."}]}，i 与输入编号一致；
 2. 不要加 $ 或 \\begin{equation} 等包裹；
 3. 下标/上标用 _ 和 ^，乘以用 \\cdot，希腊字母用 \\alpha 等，分式用 \\frac，根号用 \\sqrt，矩阵/多行可省略；
-4. 如果某行明显是正文叙述/无法可靠还原，latex 返回空字符串 ""；
-5. 只输出 JSON，不要解释。
+4. 文本层提取会把公式打散：分母/根号/指数常掉到行尾或断成数字连写，必须按数学含义还原成标准结构，例如：
+   - "Attention(Q, K, V ) = softmax(QKT )V √dk" → "Attention(Q,K,V)=\\mathrm{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V"（行尾的 √dk 是分母，不是乘数）
+   - "PE(pos,2i) = sin(pos/100002i/dmodel)" → "PE_{(pos,2i)}=\\sin\\left(\\frac{pos}{10000^{2i/d_{model}}}\\right)"
+   - "lrate = d−0.5model · min(step_num−0.5, step_num · warmup_steps−1.5)" → "\\mathrm{lrate}=d_{\\mathrm{model}}^{-0.5}\\cdot\\min\\left(\\mathrm{step\\_num}^{-0.5},\\mathrm{step\\_num}\\cdot\\mathrm{warmup\\_steps}^{-1.5}\\right)"
+5. 多字母名字要作为一个整体：变量下标用 _{...}（d_{ff}、P_{drop}、W_i^Q），英文单词/带下划线的名字（step_num、warmup_steps）用 \\mathrm{...} 或 \\text{...} 包裹，避免被逐字母斜体或把下划线误当下标；
+6. 每条 LaTeX 命令与紧随其后的字母之间要有分隔（如 \\Omega T 不能写成 \\OmegaT），保证 KaTeX 能渲染；
+7. 一个符号上不能叠加两个上标：撇号（prime）后不能再直接接 ^，要写成 {h'}_m^{...} 或 h_m'；幂次用 \\{...\\} 包裹；
+8. 如果某行明显是正文叙述/无法完整还原，latex 返回空字符串 "";
+9. 只输出 JSON，不要解释。
 
 候选行：
 {lines}"""
+
+
+# KaTeX 可识别的常见命令（用于修正模型把命令与后续字母粘连，如 \OmegaT → \Omega T）
+_KNOWN_TEX_CMDS = set("""
+alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi varpi rho varrho
+sigma varsigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega
+frac dfrac tfrac sqrt sum prod int oint lim limsup liminf min max arg sin cos tan cot sec arcsin arccos arctan
+sinh cosh tanh exp log ln lg det dim ker gcd deg hom sup inf Pr
+cdot times div pm mp ast star circ bullet oplus otimes cap cup setminus
+leq geq neq approx sim simeq cong equiv propto ll gg prec succ subset supset subseteq supseteq in notin ni
+rightarrow leftarrow leftrightarrow Rightarrow Leftarrow Leftrightarrow mapsto to gets
+infty partial nabla prime emptyset varnothing forall exists neg land lor
+hat widehat bar overline underline vec dot ddot tilde widetilde check breve acute grave
+mathrm mathbf mathit mathcal mathbb mathfrak mathsf mathtt mathnormal text textrm textbf textit
+operatorname left right big Big bigg Bigg middle
+quad qquad hspace vspace
+ldots cdots vdots ddots dots
+begin end aligned align array cases matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix
+binom dbinom tbinom over atop choose
+overbrace underbrace overrightarrow overleftarrow xrightarrow xleftarrow
+displaystyle textstyle scriptstyle scriptscriptstyle limits nolimits
+langle rangle lfloor rfloor lceil rceil vert Vert mid nmid backslash
+coprod bigcup bigcap iint iiint
+ell hbar bmod pmod mod boxed color colorbox phantom hphantom vphantom
+""".split())
+
+
+def _fix_tex_commands(t: str) -> str:
+    """修正 \OmegaT 这类“已知命令 + 紧贴字母”粘连：拆成 \Omega T，避免 KaTeX 报未定义命令。"""
+    def rep(m):
+        name = m.group(1)
+        if name in _KNOWN_TEX_CMDS:
+            return m.group(0)
+        for cut in range(len(name) - 1, 1, -1):
+            if name[:cut] in _KNOWN_TEX_CMDS:
+                return "\\" + name[:cut] + " " + name[cut:]
+        return m.group(0)
+    return re.sub(r"\\([A-Za-z]+)", rep, t)
+
+
+def _balance_parens(tex: str) -> str:
+    """补齐模型偶发丢失的右括号（如 Attention(... 缺结尾 )），圆括号/方括号分开配平。"""
+    t = str(tex or "")
+    for op, cl in (("(", ")"), ("[", "]")):
+        n = t.count(op) - t.count(cl)
+        if 0 < n <= 3:
+            t = t + cl * n
+    return t
+
+
+def _latex_sanity(tex: str) -> bool:
+    """轻量 LaTeX 合法性检查（对应 KaTeX 的硬报错来源）：括号配平 + 不出现未定义命令。"""
+    t = str(tex or "")
+    if not t.strip():
+        return False
+    for op, cl in (("{", "}"), ("(", ")"), ("[", "]")):
+        depth = 0
+        for ch in t:
+            if ch == op:
+                depth += 1
+            elif ch == cl:
+                depth -= 1
+                if depth < 0:
+                    return False
+        if depth != 0:
+            return False
+    if re.search(r"\\\\(?=[A-Za-z])", t):   # 双反斜杠粘命令（模型多转义成 \\mathrm{...}）会让命令失效
+        return False
+    if re.search(r"\^(?:\\[A-Za-z]+|\{[^{}]*\}|[^\s{}\\])\s*\^", t):   # 同一基上叠两个上标，KaTeX 直接报错
+        return False
+    if re.search(r"'[^\s']*\^", t):                      # 撇号已是上标，后面不能再接 ^
+        return False
+    for m in re.finditer(r"\\([A-Za-z]+)", t):
+        if m.group(1) not in _KNOWN_TEX_CMDS:
+            return False
+    return True
 
 
 def _clean_latex(tex: str) -> str:
@@ -992,6 +1116,17 @@ def _clean_latex(tex: str) -> str:
     # 去掉模型偶发的尾部多余反斜杠（如 \right\} 后面多一个 \），否则 KaTeX 报错整条变红
     while t.endswith("\\"):
         t = t[:-1].rstrip()
+    # 模型偶发把公式用单/双引号包起来（如 ''=E[x]+1''），去掉外层引号
+    if len(t) > 4 and t[0] == "'" and t[-1] == "'":
+        t = t.strip("'").strip()
+    if len(t) > 4 and t[0] == "`" and t[-1] == "`":
+        t = t.strip("`").strip()
+    # 模型 JSON 里漏转义反斜杠产生的控制字符（\x0c 实为 \f、\x08 实为 \b、tab 实为 \t）
+    t = t.replace("\x0c", "\\f").replace("\x08", "\\b").replace("\t", "\\t")
+    # 只修正“双反斜杠粘着命令名”的情况（\\mathrm → \mathrm）；矩阵/分段函数里的换行 \\ 必须保留
+    t = re.sub(r"\\\\(?=[A-Za-z])", r"\\", t)
+    t = _fix_tex_commands(t[:300])
+    t = _balance_parens(t)
     return t[:300]
 
 
@@ -1057,7 +1192,9 @@ def _convert_formulas_to_latex(formulas):
     todo = [x for x in items if not x.get("scanned") and not x.get("crop")]
     if not todo:
         return items
-    todo = todo[: max(1, int(CONFIG.get("structure_max_formulas", 40)))]
+    todo = todo[: max(1, int(CONFIG.get("structure_max_formulas", 200)))]
+    # 已有 latex 的条目跳过（支持重复调用 / 二次补转）
+    todo = [x for x in todo if not x.get("latex")]
     batch_size = 6
     for start in range(0, len(todo), batch_size):
         batch = todo[start:start + batch_size]
@@ -1070,14 +1207,33 @@ def _convert_formulas_to_latex(formulas):
             print(f"⚠️ 公式 LaTeX 转换失败（保留原文行）: {e}")
             continue
         for i, it in enumerate(batch):
-            tex = mapping.get(i + 1)
+            tex = _clean_latex(mapping.get(i + 1) or "")
             if not tex:
                 continue
-            if _latex_matches_raw(it.get("raw", ""), tex):
+            if _latex_matches_raw(it.get("raw", ""), tex) and _latex_sanity(tex):
                 it["latex"] = tex
             else:
-                print(f"⚠️ 公式对齐校验未通过，丢弃错位 LaTeX: {str(it.get('raw'))[:40]!r} -> {tex[:50]!r}")
-    return todo
+                print(f"⚠️ 公式对齐/合法性校验未通过，丢弃错位 LaTeX: {str(it.get('raw'))[:40]!r} -> {tex[:50]!r}")
+    # 二次补转：批量中未通过对齐校验/被模型跳过/批次超时的条目，逐条单独请求。
+    # 单条请求不存在编号错位风险，拿到非空 LaTeX 即可直接采用（修 \hat/\argmax/\frac 等命令
+    # 被字数比对误杀的情况）。
+    for it in todo:
+        if it.get("latex"):
+            continue
+        raw = str(it.get("raw", ""))[:160]
+        if not raw.strip():
+            continue
+        try:
+            prompt = _FORMULA_LATEX_PROMPT.replace("{lines}", f"1. {raw}")
+            res = call_llm(prompt, is_json=True)
+            mp = _parse_latex_items(str(res.choices[0].message.content or ""))
+            tex = _clean_latex(mp.get(1) or "")
+            if tex and _latex_sanity(tex):
+                it["latex"] = tex
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ 单条公式补转失败（保留原文行）: {raw[:40]!r} {e}")
+            continue
+    return items   # 保留全部公式条目（含未转写/扫描件裁剪），只替换成功转写的 latex
 
 
 def process_meta_task(filename: str, full_text: str, formulas=None):
@@ -1145,6 +1301,19 @@ def _ingest_pdf(contents: bytes, filename: str, background_tasks: BackgroundTask
             print(f"🧮 [{filename}] 表格坐标重建：{sum(1 for t in tbls if t.get('grid'))}/{len(tbls)} 张")
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ [{filename}] 表格坐标重建失败（回退原文）：{e}")
+    # 参考文献逐条抽取：直接用 PDF 原文按页文本（不走带 overlap 的向量块，避免条目粘连/污染）
+    try:
+        if not structure.get("reference_entries") and int(structure.get("references_start_page") or 0) > 0:
+            _start = int(structure["references_start_page"])
+            _apx = int(structure.get("appendix_start_page") or 0)
+            _end = (_apx - 1) if _apx > _start else 0
+            _rmap = _pdf_ref_pages_map(contents, _start, _end)
+            if _rmap:
+                _fill_reference_entries(structure, _rmap)
+                print(f"📚 [{filename}] 参考文献条目 {len(structure.get('reference_entries') or [])} 条（PDF 原文抽取）")
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ [{filename}] 参考文献条目抽取失败（回退后台任务）: {e}")
+
     toc = _extract_pdf_toc(contents)
     if not toc:
         # 扫描件/无书签 PDF：用 OCR 文本按编号与章节名推断一~三级标题树
@@ -1516,6 +1685,11 @@ def doc_analyze(doc: str = Form(...)):
                 if not prev.get("reference_entries"):
                     _fill_reference_entries(prev, pages_map)
                 registry[doc]["structure"] = prev
+            ents_n = len(prev.get("reference_entries") or [])
+            if ents_n:
+                # 参考文献条数以逐条抽取结果为准，不用 LLM 摘要列表（最多 20 条）冒充总数
+                fields["refs_count"] = ents_n
+                registry[doc]["meta"] = fields
             if not (registry[doc].get("toc") or []) and pages_map:
                 try:
                     toc_inf = infer_toc_from_pages(pages_map)
@@ -1868,7 +2042,7 @@ def _load_mock_arxiv() -> list:
 
 
 @retry(wait=wait_fixed(2), stop=stop_after_attempt(2))
-def _fetch_arxiv_live(query: str, category: str, max_results: int) -> list:
+def _fetch_arxiv_live(query: str, category: str, max_results: int, field: str = "all") -> list:
     is_all = (category or "").strip().lower() in {"all", "*"}
     if is_all:
         category = ""
@@ -1877,7 +2051,7 @@ def _fetch_arxiv_live(query: str, category: str, max_results: int) -> list:
         query = ""
     parts = []
     if query:
-        parts.append(f"all:{query}")
+        parts.append(f"{field}:{query}")
     if category:
         parts.append(f"cat:{category}")
     if parts:
@@ -2112,6 +2286,350 @@ def arxiv_download(background_tasks: BackgroundTasks, arxiv_url: str = Form(...)
 
 
 # ==========================================
+# 模块四（增强）：引用含金量 / 参考文献下钻 / arXiv 定期追踪
+# ==========================================
+_PERF_CTX_RE = re.compile(
+    r"(?i)(see also|see\s*\[|for more details|for details|for an overview|for a review|"
+    r"and references therein|such as\s*\[|e\.g\.,?\s*\[|many works|several works|"
+    r"a number of works|respectively|详见|参见|更多见|如\s*\[)")
+_SUBST_CTX_RE = re.compile(
+    r"(?i)(propose|present|introduce|show|demonstrate|employ|adopt|use|use of|compare|"
+    r"achieve|outperform|train|evaluate|improve|extend|design|develop|argue|investigate|"
+    r"study|report|observe|explore|apply|built on|build on|follow|following|"
+    r"提出|采用|使用|表明|证明|优于|改进|基于|对比)")
+
+
+def _sentence_around(text: str, start: int, end: int, pad: int = 120) -> str:
+    seg = text[max(0, start - pad): min(len(text), end + pad)]
+    left = max(seg.rfind("。", 0, pad), seg.rfind(". ", 0, pad), seg.rfind("！", 0, pad), seg.rfind("？", 0, pad))
+    if left >= 0:
+        seg = seg[left + 1:]
+    right_candidates = [p for p in (seg.find("。", pad), seg.find(". ", pad), seg.find("！", pad), seg.find("？", pad)) if p >= 0]
+    if right_candidates:
+        seg = seg[: min(right_candidates) + 1]
+    return re.sub(r"\s+", " ", seg).strip()
+
+
+def _ref_quality(doc: str) -> dict:
+    """引用含金量：按正文引用上下文给每条参考文献打分，区分实质引用 / 弱引用 / 应付式引用。"""
+    reg = _load_registry() or {}
+    st = ((reg.get(doc) or {}).get("structure") or {})
+    entries = st.get("reference_entries") or []
+    if not entries:
+        return {"doc": doc, "total": 0, "kept": 0, "dropped": 0, "items": [],
+                "message": "该文献未抽取到逐条参考文献（可能为扫描件或参考文献页缺失）"}
+
+    ctx_by_n: Dict[str, List[str]] = {}
+    ay_ctx: Dict[tuple, List[str]] = {}   # 作者-年份制引用（如 Abdal et al. (2019)）的上下文
+    try:
+        got = collection.get(where={"source": doc}, include=["documents", "metadatas"])
+        ref_start = int(st.get("references_start_page") or 0)
+        for text, m in zip(got.get("documents") or [], got.get("metadatas") or []):
+            m = m or {}
+            if is_reference_type(m):
+                continue
+            t = str(text or "")
+            pg_s = str(m.get("page") or "")
+            pg = int(pg_s) if pg_s.isdigit() else 0
+            # 作者-年份制：只在正文页（参考文献起始页之前）扫描括号里的年份，取年份前最近的大写姓氏作键
+            if not (ref_start and pg >= ref_start):
+                for pm in re.finditer(r"\(([^()]{0,140})\)", t):
+                    inner = pm.group(1)
+                    if not re.search(r"(?:19|20)\d{2}", inner):
+                        continue
+                    for ym in re.finditer(r"((?:19|20)\d{2})[a-z]?", inner):
+                        pre = inner[max(0, ym.start() - 60): ym.start()]
+                        names = re.findall(r"([A-Z][A-Za-z\-']{2,})", pre)
+                        if not names:
+                            win = t[max(0, pm.start() - 70): pm.start()]
+                            names = re.findall(r"([A-Z][A-Za-z\-']{2,})", win)
+                        if not names:
+                            continue
+                        sent = _sentence_around(t, pm.start(), pm.end())
+                        ay_ctx.setdefault((names[-1].lower(), ym.group(1)), []).append(sent)
+            for mm in re.finditer(r"\[([\d,，\s\-–]+)\]", t):
+                raw = mm.group(1)
+                nums = set()
+                for part in re.split(r"[,，]", raw):
+                    part = part.strip()
+                    r = re.fullmatch(r"(\d+)\s*[-–]\s*(\d+)", part)
+                    if r:
+                        a, b = int(r.group(1)), int(r.group(2))
+                        if 0 < a <= b <= a + 30:
+                            nums.update(str(x) for x in range(a, b + 1))
+                    elif part.isdigit():
+                        nums.add(part)
+                if not nums:
+                    continue
+                sent = _sentence_around(t, mm.start(), mm.end())
+                for n in nums:
+                    ctx_by_n.setdefault(n, []).append(sent)
+    except Exception as e:
+        print(f"引用上下文扫描失败: {e}")
+
+    items = []
+    for i, e in enumerate(entries):
+        n = str(e.get("n") or (i + 1)).strip()
+        text = re.sub(r"\s+", " ", str(e.get("text") or "")).strip()
+        ctxs = ctx_by_n.get(n, [])
+        if not ctxs:
+            # 作者-年份制文献（如教材/综述）：用「第一作者姓 + 年份」回退匹配正文引用
+            sm = re.match(r"^([A-Z][A-Za-z\-']+)", text)
+            ym2 = re.search(r"\(((?:19|20)\d{2})[a-z]?\)", text)
+            if sm and ym2:
+                ctxs = ay_ctx.get((sm.group(1).lower(), ym2.group(1)), [])
+        sub = perf = neutral = 0
+        for c in ctxs:
+            if _SUBST_CTX_RE.search(c) and not _PERF_CTX_RE.search(c):
+                sub += 1
+            elif _PERF_CTX_RE.search(c) or c.count("[") >= 2:
+                perf += 1
+            else:
+                neutral += 1
+        score = 0
+        if ctxs:
+            score += 35
+        score += min(30, sub * 15)
+        if re.search(r"(?:19|20)\d{2}", text):
+            score += 10
+        if re.search(r"(?i)(arxiv|doi|https?://|proceedings|conference|journal|press|ieee|acl|emnlp|neurips|icml|iclr|cvpr)", text):
+            score += 10
+        if len(text) >= 80:
+            score += 10
+        if perf and sub == 0:
+            score -= 20
+        score = max(0, min(100, int(score)))
+
+        if not ctxs:
+            grade, keep = "应付式（正文未引用）", False
+            reason = "正文未检索到该条目的 [N] 引用：疑似只列在参考文献表/综述列举中"
+        elif sub == 0 and perf >= 1:
+            grade, keep = "应付式引用", False
+            reason = f"仅出现在客套/列举语境（{perf} 处），无实质使用"
+        elif sub >= 1:
+            grade, keep = "实质引用", True
+            reason = f"正文实质引用 {sub} 处（客套/列举 {perf} 处，中性提及 {neutral} 处），条目完整度 {'高' if score >= 70 else '中'}"
+        else:
+            grade, keep = ("弱引用", len(ctxs) >= 2 and score >= 45)
+            reason = f"正文出现 {len(ctxs)} 处（中性提及 {neutral} 处），未见明确使用动词：按引用深度排在末位"
+        items.append({
+            "n": n, "text": text[:220], "page": int(e.get("page") or 0) if str(e.get("page") or "").isdigit() else e.get("page"),
+            "in_text": len(ctxs), "substantive": sub, "perfunctory": perf,
+            "score": score, "grade": grade, "keep": keep, "reason": reason,
+            "contexts": [c[:120] for c in ctxs[:2]],
+        })
+
+    items.sort(key=lambda x: (-x["score"], int(x["n"]) if str(x["n"]).isdigit() else 9999))
+    kept = sum(1 for x in items if x["keep"])
+    return {"doc": doc, "total": len(items), "kept": kept, "dropped": len(items) - kept, "items": items}
+
+
+class RefQualityReq(BaseModel):
+    doc_filter: str = ""
+    doc_filters: List[str] = []
+
+
+@app.post("/ref_quality")
+async def ref_quality(req: RefQualityReq):
+    try:
+        doc = (req.doc_filter or (req.doc_filters[0] if req.doc_filters else "")).strip()
+        if not doc:
+            return {"error": "缺少 doc"}
+        return _ref_quality(doc)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+_VENUE_SEG_RE = re.compile(
+    r"(?i)(arxiv|preprint|proceedings|conference|journal|press|workshop|symposium|"
+    r"vol\.|pp\.|https?://|doi|ieee|acm|acl|emnlp|neurips|icml|iclr|cvpr|in\s+\w+)")
+_AUTHOR_SEG_RE = re.compile(r"(?i)(\band\b|,.*,)|(?:\b[A-Z]\.){2,}")
+
+
+def _guess_ref_title(text: str) -> str:
+    """从参考文献条目里猜标题：跳过作者段（含 and/多逗号/缩写名）与出处段（arxiv/proceedings/年份）。"""
+    t = re.sub(r"^\[\d+\]\s*", "", (text or "").strip())
+    segs = [s.strip(" .") for s in re.split(r"\.\s+", t) if s.strip(" .")]
+    cand = ""
+    for idx, s in enumerate(segs):
+        if len(s) < 8 or len(s) > 180:
+            continue
+        if _VENUE_SEG_RE.search(s) or _AUTHOR_SEG_RE.search(s):
+            continue
+        if re.search(r"(?:19|20)\d{2}\s*$", s):
+            continue
+        cand = s
+        break
+    if not cand:
+        cand = segs[1] if len(segs) >= 2 else t
+    cand = re.sub(r"(?i)\barxiv:.*$", "", cand).strip(" .")
+    return cand[:140]
+
+
+def _ref_key(text: str) -> tuple:
+    """参考文献规范化键：优先用标题（跨文献可合并同一篇被引文献），否则用清洗后的条目文本。"""
+    title = _guess_ref_title(text)
+    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    if len(norm) >= 10:
+        return "ref:" + norm[:90], title
+    cleaned = re.sub(r"\s+", " ", clean_ref_name(text or "")).strip()
+    return "ref:" + re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()[:80], cleaned[:90]
+
+
+class RefDrillReq(BaseModel):
+    doc: str = ""
+    top_k: int = 4
+
+
+@app.post("/ref_drill")
+async def ref_drill(req: RefDrillReq):
+    """参考文献下钻：按引用含金量取高价值条目 → arXiv 标题匹配 → 给出可下载入库的候选。"""
+    doc = (req.doc or "").strip()
+    if not doc:
+        return {"error": "缺少 doc"}
+    top_k = max(1, min(int(req.top_k or 4), 8))
+    q = _ref_quality(doc)
+    if not q.get("items"):
+        return {"error": q.get("message") or "未抽取到参考文献"}
+    picked = [it for it in q["items"] if it.get("keep")][:top_k]
+    out = []
+    for it in picked:
+        title = _guess_ref_title(it.get("text") or "")
+        matches = []
+        err = ""
+        try:
+            matches = _fetch_arxiv_live(title, "all", 2, field="ti")
+        except Exception as e:
+            err = f"arXiv 检索失败：{e}"
+        for m in matches:
+            m["local_relevance"], m["top_local_source"] = _compute_local_relevance(m.get("title", ""), m.get("summary", ""))
+            m["recommend_reason"] = _generate_recommend_reason(m, m["local_relevance"], m["top_local_source"])
+        out.append({"ref": it, "query_title": title, "matches": matches[:2], "error": err})
+    return {"doc": doc, "total": q.get("total", 0), "kept": q.get("kept", 0), "items": out}
+
+
+_TRACK_STATE: Dict[str, Any] = {"last_refresh": 0.0, "items": [], "seen": [], "category": "", "error": ""}
+_TRACK_LOCK = threading.Lock()
+
+
+def _track_path() -> str:
+    return CONFIG.get("arxiv_track_path") or os.path.join(BASE_DIR, "arxiv_track.json")
+
+
+def _load_track() -> None:
+    p = _track_path()
+    if not os.path.exists(p):
+        return
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _TRACK_STATE.update({k: data.get(k, _TRACK_STATE.get(k)) for k in ("last_refresh", "items", "seen", "category", "error")})
+    except Exception as e:
+        print(f"读取 arXiv 追踪缓存失败: {e}")
+
+
+def _save_track() -> None:
+    try:
+        with open(_track_path(), "w", encoding="utf-8") as f:
+            json.dump(_TRACK_STATE, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"保存 arXiv 追踪缓存失败: {e}")
+
+
+def _refresh_arxiv_track(force: bool = False) -> dict:
+    """定期追踪：拉取默认分类最新论文，标注新论文 / 本地相关性 / GitHub 与推荐理由。"""
+    with _TRACK_LOCK:
+        now = time.time()
+        interval = float(CONFIG.get("arxiv_track_interval_hours", 6)) * 3600
+        last = float(_TRACK_STATE.get("last_refresh") or 0)
+        if not force and last and now - last < interval and _TRACK_STATE.get("items"):
+            return dict(_TRACK_STATE)
+        cat = CONFIG["arxiv_default_category"]
+        try:
+            items = _fetch_arxiv_live("", cat, int(CONFIG.get("arxiv_track_max", 12)))
+        except Exception as e:
+            _TRACK_STATE["error"] = f"arXiv 刷新失败：{e}"
+            return dict(_TRACK_STATE)
+        seen = set(str(x) for x in (_TRACK_STATE.get("seen") or []))
+        first_run = not seen
+        new_cnt = 0
+        for p in items:
+            key = str(p.get("arxiv_url") or p.get("title") or "")
+            p["is_new"] = first_run or key not in seen
+            if p["is_new"]:
+                new_cnt += 1
+            p["local_relevance"], p["top_local_source"] = _compute_local_relevance(p.get("title", ""), p.get("summary", ""))
+            p["recommend_reason"] = _generate_recommend_reason(p, p["local_relevance"], p["top_local_source"])
+            p["first_seen"] = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
+        items.sort(key=lambda x: (1 if x.get("github_url") else 0, x.get("local_relevance", 0)), reverse=True)
+        keys = [str(p.get("arxiv_url") or p.get("title") or "") for p in items]
+        _TRACK_STATE.update({
+            "last_refresh": now,
+            "items": items,
+            "seen": sorted(seen | set(keys))[-500:],
+            "category": cat,
+            "error": "",
+            "new_count": new_cnt,
+        })
+        _save_track()
+        return dict(_TRACK_STATE)
+
+
+@app.get("/arxiv_track")
+async def arxiv_track_get():
+    if not _TRACK_STATE.get("last_refresh"):
+        _load_track()
+    st = dict(_TRACK_STATE)
+    return {
+        "last_refresh": st.get("last_refresh") or 0,
+        "last_refresh_text": datetime.fromtimestamp(st["last_refresh"]).strftime("%Y-%m-%d %H:%M")
+        if st.get("last_refresh") else "",
+        "interval_hours": CONFIG.get("arxiv_track_interval_hours", 6),
+        "category": st.get("category") or CONFIG["arxiv_default_category"],
+        "items": st.get("items") or [],
+        "new_count": st.get("new_count", 0),
+        "error": st.get("error") or "",
+    }
+
+
+@app.post("/arxiv_track")
+async def arxiv_track_refresh():
+    try:
+        st = await asyncio.to_thread(_refresh_arxiv_track, True)
+        return {
+            "last_refresh": st.get("last_refresh") or 0,
+            "last_refresh_text": datetime.fromtimestamp(st["last_refresh"]).strftime("%Y-%m-%d %H:%M")
+            if st.get("last_refresh") else "",
+            "items": st.get("items") or [],
+            "new_count": st.get("new_count", 0),
+            "error": st.get("error") or "",
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.on_event("startup")
+async def _start_arxiv_tracker():
+    """启动后台定时刷新（默认每 6 小时一次，启动 90 秒后先刷一次；ARXIV_TRACK_AUTO=0 可关闭）。"""
+    if not CONFIG.get("arxiv_track_auto", True):
+        return
+
+    async def _loop():
+        await asyncio.sleep(90)
+        while True:
+            try:
+                await asyncio.to_thread(_refresh_arxiv_track, False)
+            except Exception as e:
+                print(f"arXiv 定时追踪失败: {e}")
+            await asyncio.sleep(1800)
+    try:
+        asyncio.create_task(_loop())
+    except Exception as e:
+        print(f"启动 arXiv 定时追踪失败: {e}")
+
+
+# ==========================================
 # 模块五：图谱 / 综述 / 未来方向
 # ==========================================
 class GraphRequest(BaseModel):
@@ -2134,118 +2652,327 @@ def _get_doc_refs(doc_name: str) -> List[str]:
     return []
 
 
+def _doc_identity(doc: str) -> dict:
+    """文献身份信息：标题 / 第一作者姓 / arXiv 编号 / 年份（用于跨文献互引匹配）。"""
+    try:
+        rec = (_load_registry() or {}).get(doc) or {}
+    except Exception:
+        rec = {}
+    meta = rec.get("meta") or {}
+    title = str(meta.get("title") or "").strip()
+    raw_authors = meta.get("authors")
+    authors: List[str] = []
+    if isinstance(raw_authors, list):
+        authors = [str(a).strip() for a in raw_authors if str(a).strip()]
+    elif isinstance(raw_authors, str) and raw_authors.strip():
+        authors = [a or b for a, b in re.findall(r"'([^']+)'|\"([^\"]+)\"", raw_authors)]
+        if not authors:
+            authors = [raw_authors.strip("[]() ")]
+    surname = ""
+    if authors:
+        parts = [p for p in re.split(r"\s+", authors[0].strip()) if p]
+        surname = parts[-1] if parts else ""
+    m = re.search(r"(\d{2})(\d{2})\.\d{4,5}", doc)
+    return {
+        "title": title or re.sub(r"\.pdf$", "", os.path.basename(doc)),
+        "surname": surname,
+        "arxiv": m.group(0) if m else "",
+        "year": f"20{m.group(1)}" if m else "",
+    }
+
+
+def _doc_cites(a: str, b: str, refs_a: List[str], entries_a: List[dict]) -> bool:
+    """a 是否引用了 b：在 a 的参考文献条目里按 arXiv 编号 / 标题 / 第一作者姓+年份 匹配。"""
+    idb = _doc_identity(b)
+    blob = " ".join(refs_a or []) + " " + " ".join(str(e.get("text") or "") for e in (entries_a or []))
+    low = blob.lower()
+    if not low.strip():
+        return False
+    if idb["arxiv"] and idb["arxiv"].lower() in low:
+        return True
+    t_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", idb["title"].lower())).strip()
+    if len(t_norm) >= 12 and t_norm in re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", low)):
+        return True
+    sur = idb["surname"].lower()
+    if len(sur) >= 3:
+        for m in re.finditer(re.escape(sur), low):
+            win = low[max(0, m.start() - 100): m.start() + 200]
+            if idb["year"] and idb["year"] in win:
+                return True
+    return False
+
+
+def _short_label(text: str, n: int = 34) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _build_graph(target_docs: List[str]) -> dict:
+    """引用拓扑图谱：节点 = 已选文献 + 其参考文献；边 = 参考文献关系 + 已选文献之间的真实互引；
+    计算 PageRank / 入度 / 出度 / 被库内文献引用次数，区分基石论文（pillar）与边缘衍生（edge）。"""
+    if not target_docs:
+        return {"nodes": [], "links": [], "message": "请先选择文献"}
+    try:
+        reg = _load_registry() or {}
+    except Exception:
+        reg = {}
+    G = nx.DiGraph()
+    for d in target_docs:
+        G.add_node(d, local=True)
+
+    total_refs = 0
+    ref_nodes = 0
+    ref_labels: Dict[str, str] = {}
+    entries_cache: Dict[str, List[dict]] = {}
+    per_doc_refs: Dict[str, List[str]] = {}
+    key_docs: Dict[str, set] = {}
+    for d in target_docs:
+        entries = ((reg.get(d) or {}).get("structure") or {}).get("reference_entries") or []
+        entries_cache[d] = entries
+        # 优先用逐条参考文献原文（完整，能抽标题）；没有时退回 Chroma 里的 refs
+        refs = [str(e.get("text") or "") for e in entries if str(e.get("text") or "").strip()]
+        if not refs:
+            refs = _get_doc_refs(d)
+        total_refs += len(refs)
+        lst: List[str] = []
+        for ref in refs:
+            clean = clean_ref_name(ref)
+            if not clean:
+                continue
+            key, label = _ref_key(clean)
+            ref_labels.setdefault(key, label)
+            lst.append(key)
+            key_docs.setdefault(key, set()).add(d)
+        per_doc_refs[d] = lst
+
+    # 被多篇已选文献共同引用的条目（跨文献合并后入度 >= 2）一定保留，其余按上限均匀抽样
+    shared = {k for k, ds in key_docs.items() if len(ds) >= 2}
+    for d in target_docs:
+        lst = per_doc_refs.get(d) or []
+        cap = 60
+        if len(lst) > cap:
+            must = [k for k in lst if k in shared]
+            rest = [k for k in lst if k not in shared]
+            need = max(0, cap - len(must))
+            if need and rest:
+                step = len(rest) / float(need)
+                rest = [rest[int(i * step)] for i in range(need)]
+            use = must + rest
+        else:
+            use = lst
+        seen_k = set()
+        for k in use:
+            if k in seen_k:
+                continue
+            seen_k.add(k)
+            G.add_edge(d, k, kind="ref")
+            ref_nodes += 1
+
+    # 已选文献之间的互引（正文引用关系由参考文献条目里的 arXiv/标题/作者+年匹配得到）
+    local_edges: List[Dict[str, str]] = []
+    for a in target_docs:
+        refs_a = _get_doc_refs(a)
+        for b in target_docs:
+            if a == b:
+                continue
+            if _doc_cites(a, b, refs_a, entries_cache.get(a) or []):
+                G.add_edge(a, b, kind="local")
+                local_edges.append({"source": a, "target": b})
+
+    if total_refs == 0 and not local_edges:
+        local_sz = CONFIG["graph_node_local_size"]
+        nodes = [
+            {"name": d, "display_name": _short_label(d), "value": 1.0, "symbolSize": local_sz,
+             "role": "user_paper", "is_local": True, "in_degree": 0, "out_degree": 0,
+             "cited_by_local": 0, "pagerank": 0.0}
+            for d in target_docs
+        ]
+        return {"nodes": nodes, "links": [],
+                "message": "未从所选文献解析到参考文献（不伪造引用）",
+                "summary": {"total_papers": len(target_docs), "total_refs": 0, "pillar_count": 0,
+                            "edge_count": 0, "local_edges": 0}}
+
+    try:
+        pagerank = nx.pagerank(G, alpha=0.85)
+    except Exception:
+        fb = CONFIG["graph_fallback_pr"]
+        pagerank = {n: fb / max(len(G.nodes()), 1) for n in G.nodes()}
+    in_deg = dict(G.in_degree())
+    out_deg = dict(G.out_degree())
+    cited_by_local: Dict[str, int] = {n: 0 for n in G.nodes()}
+    for d in target_docs:
+        for n in G.successors(d):
+            cited_by_local[n] = cited_by_local.get(n, 0) + 1
+
+    scores = list(pagerank.values())
+    avg = sum(scores) / len(scores) if scores else 0.0
+    max_score = max(scores) if scores else 1.0
+    pillar_threshold = avg * CONFIG["pillar_ratio"]
+    base_sz = CONFIG["graph_node_base_size"]
+    range_sz = CONFIG["graph_node_size_range"]
+    fb_sz = CONFIG["graph_node_fallback_size"]
+    scale = CONFIG["pagerank_scale"]
+
+    nodes = []
+    for n in G.nodes():
+        score = float(pagerank.get(n, 0.0))
+        if n in target_docs:
+            role = "user_paper"
+        elif in_deg.get(n, 0) >= 2 or cited_by_local.get(n, 0) >= 2 or score >= pillar_threshold:
+            role = "pillar"   # 被多篇引用 / 高 PageRank：基石论文
+        else:
+            role = "edge"     # 仅被单篇引用：边缘衍生节点
+        nodes.append({
+            "name": n,
+            "display_name": _short_label(ref_labels.get(n, n), 40),
+            "value": round(score * scale, 2),
+            "symbolSize": base_sz + (score / max_score) * range_sz if max_score > 0 else fb_sz,
+            "role": role,
+            "is_local": n in target_docs,
+            "in_degree": int(in_deg.get(n, 0)),
+            "out_degree": int(out_deg.get(n, 0)),
+            "cited_by_local": int(cited_by_local.get(n, 0)),
+            "pagerank": round(score, 4),
+        })
+
+    links = [{"source": s, "target": t, "kind": (data.get("kind") or "ref")}
+             for s, t, data in G.edges(data=True)]
+    pillar_nodes = sorted(
+        [n for n in nodes if n["role"] == "pillar"],
+        key=lambda x: (x["cited_by_local"], x["pagerank"]), reverse=True,
+    )
+    return {
+        "nodes": nodes, "links": links, "message": "ok",
+        "summary": {
+            "total_papers": len(target_docs),
+            "total_refs": total_refs,
+            "ref_nodes": ref_nodes,
+            "node_count": len(nodes),
+            "pillar_count": len(pillar_nodes),
+            "edge_count": sum(1 for n in nodes if n["role"] == "edge"),
+            "local_edges": len(local_edges),
+            "local_pairs": local_edges,
+            "top_pillars": [
+                {"name": n["display_name"], "cited_by_local": n["cited_by_local"],
+                 "in_degree": n["in_degree"], "pagerank": n["pagerank"]}
+                for n in pillar_nodes[:8]
+            ],
+        },
+    }
+
+
 @app.post("/graph")
 async def get_citation_graph(req: GraphRequest):
     try:
         target_docs: List[str] = req.doc_filters or (
             [req.doc_filter] if req.doc_filter else []
         )
-        if not target_docs:
-            return {"nodes": [], "links": [], "message": "请先选择文献"}
-
-        G = nx.DiGraph()
-        for d in target_docs:
-            G.add_node(d)
-
-        total_refs = 0
-        for d in target_docs:
-            refs = _get_doc_refs(d)
-            total_refs += len(refs)
-            for ref in refs:
-                clean = clean_ref_name(ref)
-                if clean:
-                    G.add_edge(d, clean)
-
-        if total_refs == 0:
-            local_sz = CONFIG["graph_node_local_size"]
-            nodes = [
-                {"name": d, "value": 1.0, "symbolSize": local_sz, "role": "user_paper", "is_local": True}
-                for d in target_docs
-            ]
-            return {"nodes": nodes, "links": [],
-                    "message": "未从所选文献解析到参考文献（不伪造引用）",
-                    "summary": {"total_papers": len(target_docs), "total_refs": 0, "pillar_count": 0}}
-
-        try:
-            pagerank = nx.pagerank(G)
-        except Exception:
-            fb = CONFIG["graph_fallback_pr"]
-            pagerank = {n: fb / max(len(G.nodes()), 1) for n in G.nodes()}
-
-        scores = list(pagerank.values())
-        avg = sum(scores) / len(scores) if scores else 0
-        max_score = max(scores) if scores else 1
-        pillar_threshold = avg * CONFIG["pillar_ratio"]
-        base_sz = CONFIG["graph_node_base_size"]
-        range_sz = CONFIG["graph_node_size_range"]
-        fb_sz = CONFIG["graph_node_fallback_size"]
-        scale = CONFIG["pagerank_scale"]
-
-        nodes = []
-        for n in G.nodes():
-            score = pagerank[n]
-            if n in target_docs:
-                role = "user_paper"
-            elif score > pillar_threshold:
-                role = "pillar"
-            else:
-                role = "edge"
-            nodes.append({
-                "name": n,
-                "value": round(score * scale, 2),
-                "symbolSize": base_sz + (score / max_score) * range_sz if max_score > 0 else fb_sz,
-                "role": role,
-                "is_local": n in target_docs,
-            })
-
-        links = [{"source": s, "target": t} for s, t in G.edges()]
-        pillar_count = sum(1 for n in nodes if n["role"] == "pillar")
-        return {"nodes": nodes, "links": links, "message": "ok",
-                "summary": {"total_papers": len(target_docs), "total_refs": total_refs, "pillar_count": pillar_count}}
+        return _build_graph(target_docs)
     except Exception as e:
         print(f"❌ 图谱失败: {e}")
         return {"nodes": [], "links": [], "message": f"图谱生成失败: {e}"}
 
 
 class ReviewRequest(BaseModel):
-    topic: str
+    topic: str = ""
+    docs: List[str] = []
+
+
+def _doc_profile(doc: str, reg: dict) -> dict:
+    rec = reg.get(doc) or {}
+    meta = rec.get("meta") or {}
+    title = str(meta.get("title") or doc)
+    abstract = str(meta.get("abstract") or "").strip()
+    lv1 = []
+    for t in (rec.get("toc") or []):
+        if int(t.get("level") or 1) == 1 and str(t.get("title") or "").strip():
+            lv1.append(f"{str(t.get('title')).strip()} (P{int(t.get('page') or 0)})")
+    return {"doc": doc, "title": title, "abstract": abstract, "toc": lv1[:24]}
+
+
+def _build_review(topic: str = "", docs: List[str] = None) -> dict:
+    """领域综述：多篇联合（文献档案 + 正文片段 + 图谱互引/基石节点），引用页码只取片段真实页。"""
+    docs = [str(d) for d in (docs or []) if str(d).strip()]
+    if not docs and (topic or "").strip():
+        docs = [topic.strip()]
+    if not docs:
+        return {"error": "缺少 topic / docs"}
+    reg = _load_registry() or {}
+    profiles = [_doc_profile(d, reg) for d in docs]
+
+    chunks_by_doc: List[tuple] = []
+    page_map = []
+    for d in docs:
+        try:
+            res = collection.query(
+                query_texts=["方法 架构 贡献 主要结论 实验 数据集"],
+                n_results=6, where={"source": d},
+            )
+            parts = []
+            if res and res.get("documents") and res["documents"][0]:
+                for doc_txt, m in zip(res["documents"][0], res["metadatas"][0]):
+                    if is_reference_type(m) or is_reference_page((m or {}).get("page")):
+                        continue
+                    pg = str((m or {}).get("page") or "").strip()
+                    parts.append(f"[{d} | Page {pg}] {doc_txt}")
+                    if pg:
+                        page_map.append({"page": pg, "doc": d})
+            chunks_by_doc.append((d, parts))
+        except Exception as e:
+            print(f"综述检索失败 {d}: {e}")
+            chunks_by_doc.append((d, []))
+
+    try:
+        gs = (_build_graph(docs) or {}).get("summary") or {}
+    except Exception:
+        gs = {}
+    local_pairs = gs.get("local_pairs") or []
+    pillars = gs.get("top_pillars") or []
+
+    prof_txt = "\n".join(
+        f"《{p['title']}》（{p['doc']}）摘要：{p['abstract'] or '（无摘要）'}\n目录：{'；'.join(p['toc']) or '（无目录）'}"
+        for p in profiles
+    )
+    body_txt = "\n\n".join("\n".join(parts) for _, parts in chunks_by_doc if parts)
+    graph_txt = ""
+    if local_pairs:
+        graph_txt += "已选文献互引：" + "；".join(f"{e['source']} → {e['target']}" for e in local_pairs) + "\n"
+    if pillars:
+        graph_txt += "图谱基石/高被引节点：" + "；".join(
+            f"{p['name']}（被库内引用 {p['cited_by_local']} 次）" for p in pillars[:8]) + "\n"
+
+    prompt = f"""你是顶尖学术综述专家。请基于以下本地文献的真实内容，用中文写一段领域简短综述（约 450~650 字）。
+结构：
+1. 研究背景与核心问题（1 段）
+2. 核心方法与基石贡献（逐篇写清各自贡献，每篇至少标 1 个页码）
+3. 共性与差异 / 演进关系（结合图谱里的互引与基石节点）
+4. 仍待解决的开放方向（2~3 条）
+严格要求：
+- 只依据下面给出的文献档案与片段，不得引入未给出的论文或外部知识；
+- 引用只能写成 [Page X]，且 X 必须是片段里出现过的页码；
+- 不要编造实验数值；
+- 只输出综述正文，不要输出提示词或解释。
+
+【文献档案】
+{prof_txt}
+
+【图谱信息】
+{graph_txt or '（无）'}
+
+【文献片段】
+{body_txt or '（无可用片段）'}"""
+    try:
+        res = call_llm(prompt)
+        text = res.choices[0].message.content.strip()
+    except Exception as e:
+        return {"error": str(e)}
+    return {"review": text, "docs": docs, "page_map": page_map}
 
 
 @app.post("/generate_review")
 async def generate_review(req: ReviewRequest):
     try:
-        all_chunks = collection.get(where={"source": req.topic})
-        macro_context_parts = []
-        if all_chunks and all_chunks['documents']:
-            sorted_chunks = sorted(zip(all_chunks['ids'], all_chunks['documents']), key=lambda x: x[0])
-            prefix = CONFIG["review_macro_label_prefix"]
-            macro_limit = CONFIG["review_macro_chunks"]
-            macro_context_parts = [doc for _, doc in sorted_chunks[:macro_limit] if prefix in doc]
-
-        search_results = collection.query(
-            query_texts=CONFIG["review_queries"],
-            n_results=CONFIG["review_local_chunks"], where={"source": req.topic},
-        )
-        local_context_parts = []
-        if search_results and search_results['documents'] and search_results['documents'][0]:
-            for doc, meta in zip(search_results['documents'][0], search_results['metadatas'][0]):
-                if not is_reference_page(meta.get('page')) and not is_reference_type(meta) and doc not in local_context_parts:
-                    local_context_parts.append(doc)
-
-        context = "\n\n".join(macro_context_parts + local_context_parts)
-        prompt = f"""你是顶尖学术综述专家。请针对「{req.topic}」这一方向，严格根据以下【论文真实内容】生成一段精炼的学术综述。
-
-要求：
-1. 第一段：总结核心架构及其演进意义。
-2. 第二段：指出论文中的"基石算法"或机制的真实贡献。
-3. 第三段：基于论文内容展望未来方向（Future Work）。
-4. 🚨 必须使用中文（简体）输出！
-
-【论文真实内容】：
-{context if context else CONFIG["fallback_no_detail"]}"""
-
-        response = call_llm(prompt)
-        return {"review": response.choices[0].message.content}
+        return _build_review(req.topic, req.docs)
     except Exception as e:
         return {"error": str(e)}
 
@@ -2255,18 +2982,18 @@ class FutureWorkReq(BaseModel):
     doc_filters: List[str] = []
 
 
-@app.post("/future_work")
-async def extract_future_work(req: FutureWorkReq):
-    target_docs: List[str] = req.doc_filters or (
-        [req.doc_filter] if req.doc_filter else []
-    )
+def _build_future_work(doc_filter: str = "", doc_filters: List[str] = None) -> dict:
+    """Future Work 提炼：多篇聚合 + 时间线排序 + 逐条判定状态（已解决/仍开放/待考证）并说明依据。"""
+    target_docs = [str(d) for d in (doc_filters or []) if str(d).strip()] or ([doc_filter] if doc_filter else [])
     if not target_docs:
         return {"error": "请先选择文献"}
-
-    all_fw = []
     max_docs = CONFIG["future_work_max_docs"]
     per_doc = CONFIG["future_work_chunks_per_doc"]
+    all_fw = []
+    timeline = []
     for doc in target_docs[:max_docs]:
+        idt = _doc_identity(doc)
+        timeline.append({"doc": doc, "title": idt["title"], "year": idt["year"]})
         try:
             res = collection.query(
                 query_texts=[CONFIG["future_work_query"]],
@@ -2277,31 +3004,59 @@ async def extract_future_work(req: FutureWorkReq):
                 for d, m in zip(res["documents"][0], res["metadatas"][0]):
                     if is_reference_type(m):
                         continue
-                    chunks.append(f"[{doc} | Page {m.get('page')}] {d}")
+                    chunks.append(f"[{doc} | Page {(m or {}).get('page')}] {d}")
             if chunks:
-                all_fw.append(f"=== 文献《{doc}》===\n" + "\n\n".join(chunks))
+                all_fw.append(
+                    f"=== 文献《{idt['title']}》（{doc}，{idt['year'] or '年份未知'}）===\n"
+                    + "\n\n".join(chunks))
         except Exception as e:
             print(f"提取 {doc} 失败: {e}")
 
     if not all_fw:
         return {"error": "未能提取到 Future Work 相关内容"}
 
-    prompt = f"""你是学术洞察专家。请完成：
+    tl = "\n".join(f"- {t['year'] or '年份未知'} · {t['title']}"
+                   for t in sorted(timeline, key=lambda x: x["year"] or "9999"))
+    prompt = f"""你是学术洞察专家。请基于以下文献片段提炼未来方向，输出一份精简清单（中文，全文不超过 14 行）。
+要求：
+1. 只从片段中找 Future Work / Future Direction / Limitations 类内容，不要整段照抄原文，每条用一句话概括（≤50 字）。
+2. 结合时间线判断每条 idea 现在是否已被后续工作解决；只列「仍开放」的方向（最多 5 条），已解决的不要列为方向。
+   多篇文献时，只要某篇片段里有明确的 Future Work / Limitations 内容，就必须至少列出该篇 1 条（不要把名额全给同一篇）；
+   每条必须写明来源文献的完整标题与片段中真实出现的页码。
+3. 严格按下列格式输出，不要额外解释、不要贴英文长引文：
+- **方向标题**（来源：《文献完整标题》 · [Page X]）— 一句话说明
+- 已排除（已被后续工作解决）：…（没有就写“无”）
 
-1. 从以下文献中提取所有明确提出的「Future Work / Future Direction / Limitations」条目。
-2. 基于你自身的知识，判断每条 idea 是否已被近年后续研究解决。
-3. 只输出「尚未被解决」且有真正探索价值的未来方向；已被解决的旧 idea 直接舍弃。
+【时间线】
+{tl}
 
-输出格式：
-- **[来源文献] 方向标题** — 说明（若无法判断就标"待考证"）
-- 中文输出，术语保留英文。
-
-【文献片段】：
+【文献片段】
 {chr(10).join(all_fw)}"""
-
     try:
         res = call_llm(prompt)
-        return {"future_work": res.choices[0].message.content, "docs": target_docs}
+        text = res.choices[0].message.content
+    except Exception as e:
+        return {"error": str(e)}
+    # 页码归属：按“（来源：《标题》 · [Page X]）”把页码映射回文献
+    page_map = []
+    title_doc = {}
+    for t in timeline:
+        if t.get("title"):
+            title_doc[str(t["title"]).strip().lower()] = t["doc"]
+        title_doc[str(t["doc"]).strip().lower()] = t["doc"]
+    for mm in re.finditer(r"来源[：:]\s*《([^》]+)》[^\[\n]{0,12}\[Page\s*(\d{1,4})\]", text or ""):
+        ttl = mm.group(1).strip().lower()
+        doc = title_doc.get(ttl) or next((d for k, d in title_doc.items() if k and (k in ttl or ttl in k)), "")
+        if doc:
+            page_map.append({"page": mm.group(2), "doc": doc})
+    return {"future_work": text, "docs": target_docs[:max_docs], "timeline": timeline,
+            "page_map": page_map}
+
+
+@app.post("/future_work")
+async def extract_future_work(req: FutureWorkReq):
+    try:
+        return _build_future_work(req.doc_filter, req.doc_filters)
     except Exception as e:
         return {"error": str(e)}
 
@@ -2522,49 +3277,99 @@ def parse_json_loose(text: str) -> dict:
         return json.loads(fixed)
 
 
-@app.post("/generate_framework")
-async def generate_framework(req: FrameworkReq):
+def _citation_of(doc: str) -> str:
+    """用登记表元信息拼规范引用（作者 + 年份 + 标题 + 来源），不调模型、不编造。"""
     try:
-        if not req.idea.strip():
-            return {"error": "Idea 不能为空"}
+        reg = _load_registry() or {}
+    except Exception:
+        reg = {}
+    meta = ((reg.get(doc) or {}).get("meta") or {})
+    title = str(meta.get("title") or "").strip() or re.sub(r"\.pdf$", "", os.path.basename(doc))
+    raw_authors = meta.get("authors")
+    authors: List[str] = []
+    if isinstance(raw_authors, list):
+        authors = [str(a).strip() for a in raw_authors if str(a).strip()]
+    elif isinstance(raw_authors, str) and raw_authors.strip():
+        s = raw_authors.strip()
+        quoted = [a or b for a, b in re.findall(r"'([^']+)'|\"([^\"]+)\"", s)]
+        if quoted:
+            authors = [x.strip() for x in quoted if x.strip()]
+        else:
+            authors = [x.strip() for x in re.split(r"[,，、;；]", s.strip("[]() ")) if x.strip()]
 
-        context_parts, candidates = [], []
-        try:
-            query_kwargs = {"query_texts": [req.idea], "n_results": CONFIG["framework_rag_k"]}
-            if req.doc_filter:
-                query_kwargs["where"] = {"source": req.doc_filter}
-            results = collection.query(**query_kwargs)
-            if results and results["documents"] and results["documents"][0]:
-                for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
-                    if is_reference_type(meta):
-                        continue
-                    src = meta.get("source", CONFIG["fallback_unknown_source"])
-                    page = meta.get("page", "?")
-                    context_parts.append(f"[{src} | Page {page}] {doc}")
-                    if src not in candidates:
-                        candidates.append(src)
-                    if len(candidates) >= CONFIG["framework_max_candidates"]:
-                        break
-        except Exception as e:
-            print(f"框架检索失败: {e}")
+    def _short(name: str) -> str:
+        parts = [p for p in re.split(r"\s+", name.strip()) if p]
+        if len(parts) >= 2:
+            sur = parts[-1]
+            initials = " ".join(f"{p[0]}." for p in parts[:-1] if p)
+            return f"{sur}, {initials}"
+        return name.strip()
 
-        candidate_text = ("\n".join(f"- {c}" for c in candidates)
-                          if candidates else CONFIG["fallback_no_candidates"])
-        context_text = ("\n\n".join(context_parts)
-                        if context_parts else CONFIG["fallback_no_context_fragment"])
+    head = ""
+    if authors:
+        head = ", ".join(_short(a) for a in authors[:3])
+        if len(authors) > 3:
+            head += ", et al."
+        if not head.endswith("et al."):
+            head = head.rstrip(".")
+    m = re.search(r"(\d{2})(\d{2})\.\d{4,5}", doc)
+    year = f"20{m.group(1)}" if m else ""
+    parts: List[str] = []
+    if head:
+        parts.append(f"{head} ({year})" if year else head)
+    parts.append(title)
+    if m:
+        parts.append(f"arXiv:{m.group(0)}")
+    else:
+        parts.append(f"本地文献：{doc}")
+    return ". ".join(parts)
 
-        # 🚨 升级 Prompt，强制扩展内容和图表复杂度
-        prompt = f"""你是顶会审稿人。请根据用户 Idea 和本地真实文献片段，生成论文框架。
+
+def _build_framework(idea: str, doc_filter: str = "") -> dict:
+    """论文框架生成（HTTP 接口与 Agent 工具共用）：无幻觉 References + 四种拓扑图脚本。"""
+    idea = (idea or "").strip()
+    if not idea:
+        return {"error": "Idea 不能为空"}
+    context_parts, candidates = [], []
+    try:
+        query_kwargs = {"query_texts": [idea], "n_results": CONFIG["framework_rag_k"]}
+        if doc_filter:
+            query_kwargs["where"] = {"source": doc_filter}
+        results = collection.query(**query_kwargs)
+        if results and results["documents"] and results["documents"][0]:
+            for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+                if is_reference_type(meta):
+                    continue
+                src = meta.get("source", CONFIG["fallback_unknown_source"])
+                page = meta.get("page", "?")
+                context_parts.append(f"[{src} | Page {page}] {doc}")
+                if src not in candidates:
+                    candidates.append(src)
+                if len(candidates) >= CONFIG["framework_max_candidates"]:
+                    break
+    except Exception as e:
+        print(f"框架检索失败: {e}")
+
+    candidate_text = ("\n".join(f"- {c}" for c in candidates)
+                      if candidates else CONFIG["fallback_no_candidates"])
+    context_text = ("\n\n".join(context_parts)
+                    if context_parts else CONFIG["fallback_no_context_fragment"])
+
+    prompt = f"""你是顶会审稿人。请根据用户 Idea 和本地真实文献片段，生成论文框架与架构拓扑图脚本。
 严格要求：
 1. 必须输出完整的 Markdown 框架，必须包含以下五个二级标题：## Abstract、## Introduction、## Related Work、## Method、## Conclusion。每个章节写 100-200 字，不能敷衍。
-2. References 只能从【候选参考文献】中选择，严禁编造候选列表之外的文献。如果候选为空，References 必须为空数组。
-3. 生成 Mermaid 架构图脚本，以 "flowchart TD" 开头。🚨必须包含至少 5 个核心模块节点（如 Input, Embedding, Encoder, Decoder, Output），严禁只画两个节点敷衍了事。
-4. 生成 TikZ 架构图脚本（LaTeX），直接输出 \\begin{{tikzpicture}}...\\end{{tikzpicture}}，不要 Markdown 代码围栏。🚨必须包含至少 3 个模块的相对复杂结构。
-5. 严格返回 JSON，不要输出 Markdown 代码围栏：
-{{"framework_markdown": "完整 Markdown 框架", "references": ["候选文献文件名"], "mermaid": "flowchart TD\\n    A[Input] --> B[Embedding]", "tikz": "\\\\begin{{tikzpicture}}...\\\\end{{tikzpicture}}"}}
+2. Related Work 只依据【本地真实文献片段】和【候选参考文献】里的工作来写，严禁引入候选之外的论文（如 Roformer、BERT 等外部工作）。
+3. References 只能从【候选参考文献】中选择（写候选文件名），严禁编造候选列表之外的文献；候选为空则返回空数组。
+4. Conclusion 不得写还没做的实验结果（不要写“实验结果表明……提升”），用“预期/将验证”等表述。
+5. 生成 Mermaid 架构图脚本，以 "flowchart TD" 开头，至少 5 个核心模块节点（如 Input, Embedding, Encoder, Decoder, Output）。
+6. 生成 TikZ 架构图脚本（LaTeX），直接输出 \\begin{{tikzpicture}}...\\end{{tikzpicture}}，不要 Markdown 代码围栏，至少 3 个模块。
+7. 生成 Graphviz DOT 脚本，以 "digraph G {{" 开头、以 "}}" 结尾，至少 5 个节点。
+8. 生成 Matplotlib 架构示意图脚本（Python，使用 matplotlib 绘制方框+箭头，含 plt.savefig 或 plt.show），只写代码。
+9. 严格返回 JSON，不要输出 Markdown 代码围栏：
+{{"framework_markdown": "完整 Markdown 框架", "references": ["候选文献文件名"], "mermaid": "flowchart TD\\n    A[Input] --> B[Embedding]", "tikz": "\\\\begin{{tikzpicture}}...\\\\end{{tikzpicture}}", "graphviz": "digraph G {{\\n  rankdir=LR;\\n  Input -> Embedding -> Encoder -> Decoder -> Output;\\n}}", "matplotlib": "import matplotlib.pyplot as plt\\n..."}}
 
 用户 Idea：
-{req.idea}
+{idea}
 
 【候选参考文献】：
 {candidate_text}
@@ -2572,60 +3377,96 @@ async def generate_framework(req: FrameworkReq):
 【本地真实文献片段】：
 {context_text}"""
 
+    try:
+        res = call_llm(prompt, is_json=True)
+        data = parse_json_loose(res.choices[0].message.content)
+    except Exception:
         try:
-            res = call_llm(prompt, is_json=True)
-            data = parse_json_loose(res.choices[0].message.content)
-        except Exception:
             res = call_llm(prompt)
             data = parse_json_loose(res.choices[0].message.content)
+        except Exception as e:
+            return {"error": f"论文框架生成失败: {str(e)}"}
+    if not isinstance(data, dict):
+        data = {}
 
-        framework_md = data.get("framework_markdown") or ""
-        if not isinstance(framework_md, str):
-            framework_md = ""
-        framework_md = framework_md.strip()
+    framework_md = data.get("framework_markdown") or ""
+    if not isinstance(framework_md, str):
+        framework_md = ""
+    framework_md = framework_md.strip()
 
-        # 🚨 增强 References 匹配（去后缀、忽略大小写）
-        raw_refs = data.get("references") or []
-        if not isinstance(raw_refs, list):
-            raw_refs = []
-        
-        def _norm_ref(s: str) -> str:
-            s = os.path.basename(str(s)).strip().lower()
-            return re.sub(r"\.pdf$", "", s)
-        
-        cand_map = {_norm_ref(c): c for c in candidates}
-        references = []
-        for r in raw_refs:
-            key = _norm_ref(r)
-            if key in cand_map:
-                references.append(cand_map[key])
-        
-        # 如果大模型瞎写导致全空，且确实有候选文献，兜底给前两个
-        if not references and candidates:
-            references = candidates[:2]
+    raw_refs = data.get("references") or []
+    if not isinstance(raw_refs, list):
+        raw_refs = []
 
-        # 🚨 清洗 Mermaid 和 TikZ，去掉可能出现的 Markdown 围栏
-        mermaid = data.get("mermaid") or ""
-        if not isinstance(mermaid, str):
-            mermaid = ""
-        mermaid = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", mermaid.strip(), flags=re.S).strip()
+    def _norm_ref(s: str) -> str:
+        s = os.path.basename(str(s)).strip().lower()
+        return re.sub(r"\.pdf$", "", s)
 
-        tikz = data.get("tikz") or ""
-        if not isinstance(tikz, str):
-            tikz = ""
-        tikz = re.sub(r"^```(?:latex|tex)?\s*|\s*```$", "", tikz.strip(), flags=re.S).strip()
+    cand_map = {_norm_ref(c): c for c in candidates}
+    ref_docs: List[str] = []
+    for r in raw_refs:
+        key = _norm_ref(r)
+        if key in cand_map and cand_map[key] not in ref_docs:
+            ref_docs.append(cand_map[key])
+    if not ref_docs and candidates:
+        ref_docs = candidates[:2]
+    citations = [_citation_of(d) for d in ref_docs]
 
-        if not framework_md:
-            framework_md = CONFIG["fallback_framework_template"].format(
-                idea=req.idea, refs_note=CONFIG["fallback_no_refs_found"],
-            )
-        if not re.match(r"^\s*(flowchart|graph)\s+", mermaid):
-            mermaid = CONFIG["fallback_mermaid_flowchart"]
-        if not tikz.startswith("\\begin{tikzpicture}"):
-            tikz = ""
+    mermaid = data.get("mermaid") or ""
+    if not isinstance(mermaid, str):
+        mermaid = ""
+    mermaid = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", mermaid.strip(), flags=re.S).strip()
 
-        return {"framework": framework_md, "references": references,
-                "mermaid": mermaid, "tikz": tikz, "sources": candidates}
+    tikz = data.get("tikz") or ""
+    if not isinstance(tikz, str):
+        tikz = ""
+    tikz = re.sub(r"^```(?:latex|tex)?\s*|\s*```$", "", tikz.strip(), flags=re.S).strip()
+
+    graphviz = data.get("graphviz") or ""
+    if not isinstance(graphviz, str):
+        graphviz = ""
+    graphviz = re.sub(r"^```(?:dot|graphviz)?\s*|\s*```$", "", graphviz.strip(), flags=re.S).strip()
+
+    mpl = data.get("matplotlib") or ""
+    if not isinstance(mpl, str):
+        mpl = ""
+    mpl = re.sub(r"^```(?:python|py)?\s*|\s*```$", "", mpl.strip(), flags=re.S).strip()
+
+    if not framework_md:
+        framework_md = CONFIG["fallback_framework_template"].format(
+            idea=idea, refs_note=CONFIG["fallback_no_refs_found"],
+        )
+    if not re.match(r"^\s*(flowchart|graph)\s+", mermaid):
+        mermaid = CONFIG["fallback_mermaid_flowchart"]
+    if not tikz.startswith("\\begin{tikzpicture}"):
+        tikz = ""
+    if not re.match(r"(?i)^\s*(di)?graph\s+[\w\"\s]*\{", graphviz):
+        graphviz = ""
+    if not re.search(r"matplotlib|plt\.", mpl):
+        mpl = ""
+
+    # 模型有时把 Mermaid/TikZ/Graphviz/Matplotlib 也写进框架 Markdown：前端单独渲染这些代码块，这里截掉避免重复
+    framework_md = re.split(r"(?m)^#{2,3}\s*(?:Mermaid|TikZ|Graphviz|Matplotlib)\s*$", framework_md)[0].rstrip()
+
+    # References 段落统一替换成规范引用条目（作者 + 年份 + 标题 + 来源），杜绝文件名裸列
+    if citations:
+        ref_block = "## References\n\n" + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(citations))
+        if re.search(r"(?m)^#{2,3}\s*References\s*$", framework_md):
+            framework_md = re.sub(
+                r"(?ms)^#{2,3}\s*References\s*$.*?(?=^#{1,3}\s|\Z)",
+                ref_block + "\n\n", framework_md,
+            ).rstrip()
+        else:
+            framework_md = framework_md.rstrip() + "\n\n" + ref_block
+
+    return {"framework": framework_md, "references": citations, "sources": ref_docs,
+            "mermaid": mermaid, "tikz": tikz, "graphviz": graphviz, "matplotlib": mpl}
+
+
+@app.post("/generate_framework")
+async def generate_framework(req: FrameworkReq):
+    try:
+        return _build_framework(req.idea, req.doc_filter)
     except Exception as e:
         return {"error": f"论文框架生成失败: {str(e)}"}
 
@@ -2686,7 +3527,8 @@ AGENT_TOOLS = [
 ]
 
 
-def _execute_tool_sync(name: str, args: dict, default_doc: str = "") -> dict:
+def _execute_tool_sync(name: str, args: dict, default_doc: str = "", target_docs: List[str] = None) -> dict:
+    target_docs = [str(d) for d in (target_docs or []) if str(d).strip()]
     try:
         if name == "search_arxiv":
             query = (args.get("query") or "").strip()
@@ -2703,111 +3545,92 @@ def _execute_tool_sync(name: str, args: dict, default_doc: str = "") -> dict:
             return {"papers": papers, "count": len(papers)}
 
         if name == "citation_graph":
-            doc = (args.get("doc_name") or default_doc).strip()
-            if not doc:
+            docs = [d for d in (args.get("doc_names") or []) if str(d).strip()]
+            if not docs:
+                doc = (args.get("doc_name") or default_doc).strip()
+                docs = [doc] if doc else []
+            if not docs:
                 return {"error": "缺少 doc_name"}
-            G = nx.DiGraph()
-            G.add_node(doc)
-            refs = _get_doc_refs(doc)
-            for r in refs:
-                clean = clean_ref_name(r)
-                if clean:
-                    G.add_edge(doc, clean)
-            try:
-                pr = nx.pagerank(G)
-            except Exception:
-                fb = CONFIG["graph_fallback_pr"]
-                pr = {n: fb / max(len(G.nodes()), 1) for n in G.nodes()}
-            top_n = CONFIG["graph_agent_top_nodes"]
-            top = sorted(pr.items(), key=lambda x: x[1], reverse=True)[:top_n]
-            scale = CONFIG["pagerank_scale"]
-            return {"pillars": [{"name": k, "score": round(v * scale, 2)} for k, v in top], "total_refs": len(refs)}
+            g = _build_graph(docs)
+            s_ = g.get("summary") or {}
+            pillars_ = s_.get("top_pillars") or []
+            pairs_ = s_.get("local_pairs") or []
+            lines = [
+                f"引用图谱概览：{s_.get('total_papers', len(docs))} 篇文献 · 参考文献 {s_.get('total_refs', 0)} 条 · "
+                f"节点 {s_.get('node_count', len(g.get('nodes') or []))} 个（基石 {s_.get('pillar_count', 0)} / "
+                f"边缘 {s_.get('edge_count', 0)}）· 已选文献互引 {s_.get('local_edges', 0)} 条",
+            ]
+            if pairs_:
+                lines.append("已选文献互引：" + "；".join(
+                    f"{str(e.get('source'))[:40]} 引用了 {str(e.get('target'))[:40]}" for e in pairs_))
+            if pillars_:
+                lines.append("基石论文（被库内多篇共同引用，按被引次数/入度/PageRank 排序，全局一份）：")
+                for i, p in enumerate(pillars_[:8], 1):
+                    lines.append(f"{i}. {p.get('name')}（被库内 {p.get('cited_by_local')} 篇引用，入度 {p.get('in_degree')}，PageRank {p.get('pagerank')}）")
+            else:
+                lines.append("未识别到被多篇共同引用的基石论文（单篇文献图谱里所有被引节点入度均为 1）。")
+            return {"summary": s_, "pillars": pillars_, "local_edges": pairs_,
+                    "total_refs": s_.get("total_refs", 0), "node_count": len(g.get("nodes") or []),
+                    "report": "\n".join(lines),
+                    "note": "report 是可直接整理成回答的图谱结论（全局一份，不要按文献拆开重复罗列）；"
+                            "该结果没有可引用的页码，回答时不要标 [Page X]"}
 
         if name == "generate_review":
             topic = (args.get("topic") or default_doc).strip()
-            if not topic:
+            docs = [str(d) for d in (args.get("doc_names") or []) if str(d).strip()]
+            if not docs and target_docs:
+                docs = [str(d) for d in target_docs if str(d).strip()]
+            if not docs and topic:
+                docs = [topic]
+            if not docs:
                 return {"error": "缺少 topic"}
-            all_chunks = collection.get(where={"source": topic})
-            parts = []
-            if all_chunks and all_chunks.get("documents"):
-                sorted_chunks = sorted(zip(all_chunks["ids"], all_chunks["documents"]), key=lambda x: x[0])
-                prefix = CONFIG["review_macro_label_prefix"]
-                parts = [d for _, d in sorted_chunks[:CONFIG["review_macro_chunks"]] if prefix in d]
-            prompt = f"针对「{topic}」，用中文写一段简洁学术综述（核心架构/基石贡献/Future Work），禁止英文段落。\n参考：{chr(10).join(parts) if parts else '暂无'}"
-            res = call_llm(prompt)
-            return {"review": res.choices[0].message.content}
+            return _build_review(topic, docs)
 
-        # 🚨 Agent 中的 generate_framework 也同步升级
         if name == "generate_framework":
             idea = (args.get("idea") or "").strip()
             if not idea:
                 return {"error": "缺少 idea"}
-            try:
-                qk = {"query_texts": [idea], "n_results": CONFIG["framework_rag_k"]}
-                if default_doc:
-                    qk["where"] = {"source": default_doc}
-                r = collection.query(**qk)
-                candidates = []
-                if r and r.get("metadatas") and r["metadatas"][0]:
-                    for m in r["metadatas"][0]:
-                        src = m.get("source")
-                        if src and src not in candidates:
-                            candidates.append(src)
-                        if len(candidates) >= CONFIG["framework_max_candidates"]:
-                            break
-            except Exception:
-                candidates = []
-            cand_text = ("\n".join(f"- {c}" for c in candidates)
-                         if candidates else CONFIG["fallback_no_candidates_short"])
-            
-            prompt = f"""写论文框架。必须包含完整 Markdown（## Abstract, ## Introduction, ## Related Work, ## Method, ## Conclusion），每个章节 100-200 字。
-References 必须从候选列表选择。
-同时生成 Mermaid 架构图（至少 5 个节点）和 TikZ 架构图。
-严格返回 JSON：{{"framework_markdown": "...", "references": [], "mermaid": "flowchart TD...", "tikz": "..."}}
-Idea：{idea}
-候选：{cand_text}"""
-            
-            try:
-                res = call_llm(prompt, is_json=True)
-                data = parse_json_loose(res.choices[0].message.content)
-            except Exception:
-                res = call_llm(prompt)
-                data = parse_json_loose(res.choices[0].message.content)
-                
-            return {
-                "framework": data.get("framework_markdown", ""),
-                "references": data.get("references", candidates),
-                "mermaid": data.get("mermaid", ""),
-                "tikz": data.get("tikz", "")
-            }
+            return _build_framework(idea, default_doc)
 
         if name == "translate_academic":
             text = (args.get("text") or "").strip()
             if not text:
                 return {"error": "缺少 text"}
-            prompt = f"请将以下中文翻译为地道学术英文，只输出译文：\n{text}"
+            prompt = ("请将以下中文翻译为地道学术英文，只输出译文，不要附加任何解释或页码，译文中不得残留任何中文字符。"
+                      "术语按领域规范译法：检索增强→retrieval-augmented，结构感知→structure-aware，"
+                      "多通道→multi-channel，确定性校验→deterministic verification，端侧→on-device。\n"
+                      f"{text}")
             res = call_llm(prompt)
-            return {"result": res.choices[0].message.content}
+            out = res.choices[0].message.content or ""
+            if re.search(r"[\u4e00-\u9fff]", out):
+                # 残留中文时严格重试一次
+                res2 = call_llm("把下面文字完整翻译成英文，一个中文字都不能留下，只输出英文译文：\n" + text)
+                out2 = res2.choices[0].message.content or ""
+                if out2.strip() and not re.search(r"[\u4e00-\u9fff]", out2):
+                    out = out2
+            if re.search(r"[\u4e00-\u9fff]", out):
+                # 仍有个别词未译（模型偶发保留“幻觉”等词）：按术语表确定性替换
+                _cjk_map = {"幻觉": "hallucination", "问答": "question answering", "摘要": "abstract",
+                            "检索增强": "retrieval-augmented", "结构感知": "structure-aware",
+                            "多通道": "multi-channel", "确定性": "deterministic", "端侧": "on-device",
+                            "实验": "experiment", "模型": "model", "方法": "method", "文献": "literature"}
+                out = re.sub(r"[\u4e00-\u9fff]+",
+                             lambda m: (" " + _cjk_map.get(m.group(0), "") + " ")
+                             if m.group(0) in _cjk_map else " ", out)
+                out = re.sub(r"[ \t]{2,}", " ", out)
+                out = re.sub(r"[ \t]+([,.;:!?])", r"\1", out).strip()
+            return {"result": out}
 
         if name == "future_work":
             doc = (args.get("doc_name") or default_doc).strip()
-            if not doc:
+            docs = [str(d) for d in (args.get("doc_names") or []) if str(d).strip()]
+            if not docs and target_docs:
+                docs = [str(d) for d in target_docs if str(d).strip()]
+            if not docs and doc:
+                docs = [doc]
+            if not docs:
                 return {"error": "缺少 doc_name"}
-            res = collection.query(
-                query_texts=[CONFIG["future_work_query"]],
-                n_results=CONFIG["future_work_chunks_per_doc"], where={"source": doc},
-            )
-            chunks = []
-            if res and res.get("documents") and res["documents"][0]:
-                for d, m in zip(res["documents"][0], res["metadatas"][0]):
-                    if is_reference_type(m):
-                        continue
-                    chunks.append(d)
-            if not chunks:
-                return {"error": "未找到 Future Work 片段"}
-            prompt = f"从以下片段提取 Future Work，剔除已被后续研究解决的旧 idea，只输出有探索价值的新方向，中文输出：\n{chr(10).join(chunks)}"
-            res2 = call_llm(prompt)
-            return {"future_work": res2.choices[0].message.content}
+            return _build_future_work("", docs)
 
         return {"error": f"未知工具 {name}"}
     except Exception as e:

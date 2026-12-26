@@ -90,6 +90,8 @@ export default function CanvasPane(p: Props) {
   // 译文按「段号槽位」存：后端并发逐段推送可能乱序到达，这里按 i 落位、渲染时按段号排序
   const [trByPage, setTrByPage] = useState<Record<number, Record<number, string>>>({});
   const [trBusy, setTrBusy] = useState<number | null>(null);
+  const [trAllBusy, setTrAllBusy] = useState(false);
+  const [trAllDone, setTrAllDone] = useState(0);
   const [msg, setMsg] = useState("");
   const trAbort = useRef<AbortController | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -298,6 +300,7 @@ export default function CanvasPane(p: Props) {
       trAbort.current?.abort();
       trAbort.current = null;
       setTrBusy(null);
+      setTrAllBusy(false);
     }
   }, [tab]);
   useEffect(() => () => trAbort.current?.abort(), []);
@@ -386,6 +389,105 @@ export default function CanvasPane(p: Props) {
     }
   };
 
+  // 整篇翻译：后端按页推进（已有译文的页直接命中缓存），前端逐页落槽位并显示进度
+  const translateAll = async () => {
+    if (!doc) return;
+    trAbort.current?.abort();
+    const ctrl = new AbortController();
+    trAbort.current = ctrl;
+    setMsg("");
+    setTrAllBusy(true);
+    setTrAllDone(0);
+    try {
+      await translateStream({ doc, all: true }, ctrl.signal, (ev: any) => {
+        if (ev.type === "page_start") {
+          const pg = Number(ev.page) || 0;
+          setTrByPage((prev) => (prev[pg] ? prev : { ...prev, [pg]: {} }));
+        } else if (ev.type === "paras") {
+          const items = (ev.items || [])
+            .map((it: any) => ({ i: Number(it.i) || 0, dst: String(it.dst || "").trim() }))
+            .filter((x: any) => x.dst);
+          if (!items.length) return;
+          setTrByPage((prev) => {
+            const slots = { ...(prev[ev.page] || {}) };
+            for (const it of items) slots[it.i] = it.dst;
+            return { ...prev, [ev.page]: slots };
+          });
+        } else if (ev.type === "page_done") {
+          setTrAllDone((d) => d + 1);
+        } else if (ev.type === "page_error" || ev.type === "error") {
+          setMsg(String(ev.message || "整篇翻译失败"));
+        }
+      });
+    } catch (e: any) {
+      if (e?.name !== "AbortError") setMsg(String(e?.message || e));
+    } finally {
+      if (trAbort.current === ctrl) {
+        trAbort.current = null;
+        setTrAllBusy(false);
+      }
+    }
+  };
+
+  // 导出中英对照：Markdown / HTML（原文 + 译文按页对照，公式与代码保持英文原文）
+  const exportTranslation = (kind: "md" | "html") => {
+    const pages = Object.keys(trByPage)
+      .map(Number)
+      .filter((pg) => Object.keys(trByPage[pg] || {}).length > 0)
+      .sort((a, b) => a - b);
+    if (!pages.length) {
+      setMsg("还没有译文可导出：请先点「翻译本页」或「整篇翻译」");
+      return;
+    }
+    const title = String(meta.title || doc || "文献");
+    const pageText = (pg: number) => {
+      const slots = trByPage[pg] || {};
+      return Object.keys(slots)
+        .map(Number)
+        .sort((a, b) => a - b)
+        .map((i) => slots[i])
+        .join("\n\n");
+    };
+    let content = "";
+    let mime = "";
+    let ext = "";
+    if (kind === "md") {
+      content = `# ${title}\n\n> 中英对照译文（原文 + 机器翻译；公式、引用编号与代码保留英文）\n\n`;
+      for (const pg of pages) {
+        content += `## Page ${pg}\n\n### 原文\n\n${String(textByPage[pg] || "").trim()}\n\n### 译文\n\n${pageText(pg).trim()}\n\n`;
+      }
+      mime = "text/markdown;charset=utf-8";
+      ext = "md";
+    } else {
+      const esc = (s: string) =>
+        s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const body = pages
+        .map(
+          (pg) =>
+            `<section><h2>Page ${pg}</h2><div class="cols"><div><h3>原文</h3><pre>${esc(
+              String(textByPage[pg] || "").trim()
+            )}</pre></div><div><h3>译文</h3><pre>${esc(pageText(pg).trim())}</pre></div></div></section>`
+        )
+        .join("\n");
+      content = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${esc(
+        title
+      )} · 中英对照</title><style>body{font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;margin:32px;line-height:1.7;color:#1f2937}h1{font-size:22px}h2{margin-top:28px;border-bottom:1px solid #e5e7eb;padding-bottom:6px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;padding:12px;margin:0}h3{font-size:13px;color:#6b7280;margin:0 0 6px}</style></head><body><h1>${esc(
+        title
+      )} · 中英对照</h1>${body}</body></html>`;
+      mime = "text/html;charset=utf-8";
+      ext = "html";
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${String(doc || "paper").replace(/\.pdf$/i, "")}_中英对照.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   /* ---------------- 引用图谱 ---------------- */
   const [graph, setGraph] = useState<GraphResult | null>(null);
   const [graphBusy, setGraphBusy] = useState(false);
@@ -424,23 +526,33 @@ export default function CanvasPane(p: Props) {
         ins = echarts.init(chartRef.current);
         const nodes = (graph.nodes || []).map((n: any) => ({
           name: String(n.name),
+          fullName: String(n.name),
+          display: String(n.display_name || n.name),
+          rawRole: String(n.role || "edge"),
+          inDeg: Number(n.in_degree) || 0,
+          citedBy: Number(n.cited_by_local) || 0,
+          pr: Number(n.pagerank) || 0,
           value: Number(n.value) || 0,
           symbolSize: Math.max(10, Math.min(46, Number(n.symbolSize) || 12)),
           itemStyle: {
             color: n.role === "pillar" ? "#f59e0b" : n.role === "user_paper" ? "#4d6bfe" : "#94a3b8",
           },
           label: {
-            show: true,
+            show: n.role === "pillar" || n.role === "user_paper",
             position: "right",
             color: "#3f4a5c",
             fontSize: 10,
             formatter: (x: any) => {
-              const s = String(x.name);
-              return s.length > 22 ? s.slice(0, 22) + "…" : s;
+              const s = String(x.data?.display || x.name);
+              return s.length > 24 ? s.slice(0, 24) + "…" : s;
             },
           },
         }));
-        const links = (graph.links || []).map((l: any) => ({ source: l.source, target: l.target }));
+        const links = (graph.links || []).map((l: any) => ({
+          source: l.source,
+          target: l.target,
+          kind: l.kind || "ref",
+        }));
         ins.setOption({
           backgroundColor: "transparent",
           tooltip: {
@@ -448,6 +560,16 @@ export default function CanvasPane(p: Props) {
             backgroundColor: "#ffffff",
             borderColor: "#e6eaf2",
             textStyle: { color: "#1f2329", fontSize: 12 },
+            formatter: (p: any) => {
+              if (p.dataType === "edge") {
+                const k = p.data?.kind === "local" ? "已选文献互引" : "参考文献关系";
+                return `${String(p.data.source)} → ${String(p.data.target)}（${k}）`;
+              }
+              const d = p.data || {};
+              const role =
+                d.rawRole === "pillar" ? "基石论文（高被引/高 PageRank）" : d.rawRole === "user_paper" ? "当前文献" : "被引节点";
+              return `<b>${d.fullName || p.name}</b><br/>类型：${role}<br/>PageRank：${d.pr ?? 0} · 入度 ${d.inDeg ?? 0} · 被库内引用 ${d.citedBy ?? 0} 次`;
+            },
           },
           series: [
             {
@@ -457,7 +579,7 @@ export default function CanvasPane(p: Props) {
               draggable: true,
               force: { repulsion: 190, edgeLength: [50, 120], gravity: 0.08 },
               lineStyle: { color: "#c3cde0", opacity: 0.55, curveness: 0.12, width: 1 },
-              emphasis: { focus: "adjacency", lineStyle: { width: 2, color: "#4d6bfe" } },
+              emphasis: { focus: "adjacency", label: { show: true }, lineStyle: { width: 2, color: "#4d6bfe" } },
               data: nodes,
               links,
             },
@@ -678,6 +800,8 @@ export default function CanvasPane(p: Props) {
     md += `\n\n## References\n${refsText}`;
     if (framework.mermaid) md += `\n\n## Mermaid\n\`\`\`mermaid\n${framework.mermaid}\n\`\`\``;
     if (framework.tikz) md += `\n\n## TikZ\n\`\`\`latex\n${framework.tikz}\n\`\`\``;
+    if (framework.graphviz) md += `\n\n## Graphviz\n\`\`\`dot\n${framework.graphviz}\n\`\`\``;
+    if (framework.matplotlib) md += `\n\n## Matplotlib\n\`\`\`python\n${framework.matplotlib}\n\`\`\``;
     const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -859,6 +983,30 @@ export default function CanvasPane(p: Props) {
                 >
                   {trBusyHere ? "翻译中…" : curTr !== undefined && curTr !== "" ? "重新翻译" : "翻译本页"}
                 </button>
+                <button
+                  className="pp-mini-btn"
+                  disabled={trAllBusy || trBusy !== null}
+                  onClick={translateAll}
+                  title="整篇翻译：逐页翻译全文（已译页直接命中缓存），完成后可导出中英对照 Markdown / HTML"
+                >
+                  {trAllBusy ? `整篇翻译中… 已完成 ${trAllDone} 页` : "整篇翻译"}
+                </button>
+                <button
+                  className="pp-mini-btn"
+                  disabled={trAllBusy}
+                  onClick={() => exportTranslation("md")}
+                  title="导出中英对照 Markdown（原文 + 译文，按页对照）"
+                >
+                  ⬇ 导出 MD
+                </button>
+                <button
+                  className="pp-mini-btn"
+                  disabled={trAllBusy}
+                  onClick={() => exportTranslation("html")}
+                  title="导出中英对照 HTML（左右双栏）"
+                >
+                  ⬇ 导出 HTML
+                </button>
               </div>
 
               {msg && (
@@ -888,7 +1036,7 @@ export default function CanvasPane(p: Props) {
                     ? `${base}&x0=${crop[0]}&y0=${crop[1]}&x1=${crop[2]}&y1=${crop[3]}`
                     : base;
                 };
-                const structuredTables = tables.filter((t) => !t.scanned).slice(0, 3);
+                const structuredTables = tables.filter((t) => !t.scanned).slice(0, 6);
                 const scannedTables = tables.filter((t) => t.scanned).slice(0, 6);
                 const hasCropFormulas = formulas.some((f) => !!(f.crop && f.crop.length === 4));
                 return (
@@ -1029,6 +1177,80 @@ export default function CanvasPane(p: Props) {
                         </details>
                       )}
                       {structuredTables.map((tb, i) => {
+                        const pg = Number(tb.page) || 1;
+                        const gHead = (tb.grid?.header || []).filter((h) => String(h || "").trim() !== "");
+                        const gRows = tb.grid?.rows || [];
+                        if (gHead.length > 0 && gRows.length > 0) {
+                          const ncol = Math.max(gHead.length, ...gRows.map((r) => (r || []).length));
+                          return (
+                            <div key={`tb-${tb.page}-${i}`} className="pp-parse-tb">
+                              <button
+                                type="button"
+                                className="pp-parse-tag pp-parse-tag-btn"
+                                title={`跳到第 ${pg} 页`}
+                                onClick={() => jumpToToc(pg)}
+                              >
+                                表 P{pg} · {gRows.length + 1}×{ncol}（按列重建 · 点击跳页）
+                              </button>
+                              <div className="pp-parse-tbwrap">
+                                <table className="pp-parse-table">
+                                  <thead>
+                                    <tr>
+                                      {Array.from({ length: ncol }).map((_, ci) => (
+                                        <th key={ci}>{gHead[ci] || ""}</th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {gRows.map((row, ri) => (
+                                      <tr key={ri}>
+                                        {Array.from({ length: ncol }).map((_, ci) => (
+                                          <td key={ci}>{(row || [])[ci] || ""}</td>
+                                        ))}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          );
+                        }
+                        if (Array.isArray(tb.crop) && tb.crop.length === 4) {
+                          const src = cropSrc(pg, tb.crop);
+                          const cap = [...tabCaps, ...figCaps].find((c) => Number(c.page) === pg);
+                          return (
+                            <div key={`tb-${tb.page}-${i}`} className="pp-parse-tb">
+                              <button
+                                type="button"
+                                className="pp-parse-tag pp-parse-tag-btn"
+                                title={`跳到第 ${pg} 页`}
+                                onClick={() => jumpToToc(pg)}
+                              >
+                                表 P{pg} · 原页表格（合并表头，点图看大图 · 点击跳页）
+                              </button>
+                              <figure className="pp-parse-fig pp-parse-cropfig">
+                                <img
+                                  src={src}
+                                  alt={`第 ${pg} 页表格`}
+                                  loading="lazy"
+                                  title="点击看大图"
+                                  onClick={() =>
+                                    setZoomImg({ src, label: `P${pg} ${cap?.label || "表格"}`.trim(), page: pg })
+                                  }
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = "none";
+                                  }}
+                                />
+                                <figcaption>
+                                  <button className="pp-link-btn" onClick={() => jumpToToc(pg)}>
+                                    P{pg}
+                                  </button>
+                                  {cap?.label || "表格"}
+                                </figcaption>
+                              </figure>
+                            </div>
+                          );
+                        }
                         const rows = (tb.preview || []).slice(0, 3);
                         const ncol = Math.max(1, ...rows.map((r) => (r || []).length));
                         return (
@@ -1037,9 +1259,9 @@ export default function CanvasPane(p: Props) {
                               type="button"
                               className="pp-parse-tag pp-parse-tag-btn"
                               title="跳到第 {tb.page} 页"
-                              onClick={() => jumpToToc(Number(tb.page) || 1)}
+                              onClick={() => jumpToToc(pg)}
                             >
-                              表 P{tb.page} · {tb.rows}×{tb.cols}（预览前 3 行 · 点击跳页）
+                              表 P{pg} · {tb.rows}×{tb.cols}（预览前 3 行 · 点击跳页）
                             </button>
                             <div className="pp-parse-tbwrap">
                               <table className="pp-parse-table">
@@ -1093,19 +1315,22 @@ export default function CanvasPane(p: Props) {
                           </div>
                         );
                       })}
-                      {tables.length === 0 && figCaps.length + tabCaps.length > 0 && (
-                        <div className="pp-parse-caps">
-                          {[...tabCaps, ...figCaps].slice(0, 12).map((c, i) => (
-                            <button
-                              key={`cap-${i}`}
-                              type="button"
-                              className="pp-parse-tag pp-parse-tag-btn"
-                              title={`跳到第 ${c.page} 页`}
-                              onClick={() => jumpToToc(Number(c.page) || 1)}
-                            >
-                              P{c.page} {c.label}
-                            </button>
-                          ))}
+                      {figCaps.length + tabCaps.length > 0 && (
+                        <div className="pp-parse-sec">
+                          <b>图表题注（{figCaps.length + tabCaps.length} 条，点击跳页）：</b>
+                          <div className="pp-parse-caps">
+                            {[...tabCaps, ...figCaps].map((c, i) => (
+                              <button
+                                key={`cap-${i}`}
+                                type="button"
+                                className="pp-parse-tag pp-parse-tag-btn"
+                                title={`跳到第 ${c.page} 页`}
+                                onClick={() => jumpToToc(Number(c.page) || 1)}
+                              >
+                                P{c.page} {c.label}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
                       {figPagesArr.length > 0 && (
@@ -1288,7 +1513,25 @@ export default function CanvasPane(p: Props) {
               <div className="pp-graph-wrap">
                 <div className="pp-graph-box" ref={chartRef} style={{ width: "100%", height: 420 }} />
                 <div style={{ padding: "4px 14px 12px", color: "#8a93a3", fontSize: 11.5 }}>
-                  节点大小 = PageRank 分数 · 🟡 基石论文（pillar）· 🔵 当前文献 · ⚪ 被引文献 · 可拖拽 / 滚轮缩放
+                  节点大小 = PageRank 分数 · 🟡 基石论文（被多篇引用/高 PageRank）· 🔵 当前文献 · ⚪ 被引节点 ·
+                  实线互引 = 已选文献之间真实引用 · 悬停节点可看入度/被引次数 · 可拖拽 / 滚轮缩放
+                  {graph.summary && (
+                    <div style={{ marginTop: 4 }}>
+                      共 {Number(graph.summary.node_count ?? graph.nodes.length)} 个节点 ·
+                      参考文献 {Number(graph.summary.total_refs ?? 0)} 条 ·
+                      基石 {Number(graph.summary.pillar_count ?? 0)} 篇 ·
+                      边缘 {Number(graph.summary.edge_count ?? 0)} 篇 ·
+                      已选文献互引 {Number(graph.summary.local_edges ?? 0)} 条
+                      {Array.isArray(graph.summary.local_pairs) && graph.summary.local_pairs.length > 0 && (
+                        <span>
+                          （{graph.summary.local_pairs
+                            .slice(0, 3)
+                            .map((e: any) => `${String(e.source).slice(0, 18)} → ${String(e.target).slice(0, 18)}`)
+                            .join("；")}）
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1306,7 +1549,7 @@ export default function CanvasPane(p: Props) {
           (!framework || !framework.framework ? (
             <div className="pp-hint">
               让 Agent 生成框架后在此查看：在对话里说「帮我生成论文框架，我的 Idea 是……」，
-              产出会自动出现在这里（含 References 白名单、Mermaid、TikZ）。
+              产出会自动出现在这里（含规范 References、Mermaid、TikZ、Graphviz、Matplotlib）。
             </div>
           ) : (
             <div className="pp-fw">
@@ -1364,6 +1607,46 @@ export default function CanvasPane(p: Props) {
                     </button>
                   </div>
                   <pre className="pp-codeblock">{String(framework.tikz)}</pre>
+                </>
+              )}
+
+              {framework.graphviz && (
+                <>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "16px 0 6px" }}>
+                    <h4 style={{ margin: 0 }}>GRAPHVIZ DOT 源码（可复制到 Graphviz / 命令行 dot）</h4>
+                    <button
+                      className="pp-mini-btn"
+                      onClick={() => {
+                        const text = String(framework.graphviz || "");
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard.writeText(text).catch(() => {});
+                        }
+                      }}
+                    >
+                      复制
+                    </button>
+                  </div>
+                  <pre className="pp-codeblock">{String(framework.graphviz)}</pre>
+                </>
+              )}
+
+              {framework.matplotlib && (
+                <>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "16px 0 6px" }}>
+                    <h4 style={{ margin: 0 }}>MATPLOTLIB 绘图脚本（Python）</h4>
+                    <button
+                      className="pp-mini-btn"
+                      onClick={() => {
+                        const text = String(framework.matplotlib || "");
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard.writeText(text).catch(() => {});
+                        }
+                      }}
+                    >
+                      复制
+                    </button>
+                  </div>
+                  <pre className="pp-codeblock">{String(framework.matplotlib)}</pre>
                 </>
               )}
             </div>

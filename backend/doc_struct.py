@@ -46,6 +46,32 @@ _MATH_SYMBOL_RE = re.compile(
 )
 _MATH_HARD_RE = re.compile(r"[=≈≤≥≠±×÷∑∏∫√∞∂∇]")
 
+# 结构抽取上限：长篇书籍也不截断（图表题注按实际数量保留，公式候选保留到上限）
+MAX_CAPTIONS = 400      # 单篇文献最多保留的图表题注条数
+MAX_FORMULAS = 200      # 单篇文献最多保留的公式片段数
+# 公式候选行噪声过滤：一行里夹着两个普通英文单词（散文特征）或私有区乱码 → 不算展示公式
+_PROSE_PAIR_RE = re.compile(r"[A-Za-z]{3,}\s+[A-Za-z]{3,}")
+_BAD_FX_RE = re.compile(r"[\uf000-\uf8ff\x00-\x08\x0b-\x1f]")
+# 代码行（教材里的 PyTorch 示例等）不是数学公式
+_CODE_LIKE_RE = re.compile(
+    r"(?:\b(?:nn|torch|np|tf|pd)\.|\b(?:import|def|return|print|range|len|str|int)\b"
+    r"|\b(?:optimizer|scheduler|criterion|module|self|lambda|DataLoader|TensorDataset)\b"
+    r"|\b(?:batch_size|shuffle|epoch_loss|x_batch|y_batch|num_workers|requires_grad)\b"
+    r"|\.item\(\)|\.backward\(\)|\.zero_grad\(|__init__|\.py\b|\.to\(device)"
+    r"|=\s*(?:model|pred|data|loss)\s*\("
+)
+
+# ---- 公式块合并：PDF 文本层常把一个多行公式拆成若干行（分式分母/根号/续行掉到下一行），
+#      这里把相邻且语义连续的候选行合成一个完整公式块，并丢掉悬空碎片（如 "= argmin"、单独的 "√dk"）。
+_FX_REL_RE = re.compile(r"[=≈≤≥∝→←]")
+_FX_DANGLE_RE = re.compile(
+    r"(?:[=+\-−·*/^,(\[{]|\\[A-Za-z]+|\b(?:argmin|argmax|min|max|sin|cos|exp|log|softmax|lim))\s*$",
+    re.I,
+)
+_FX_START_CONT_RE = re.compile(r"^[=+\-−·*/^,)\]}]")
+_EQ_NUM_RE = re.compile(r"(?<=\s)\(\d{1,2}(?:\.\d+)?\)(?=\s|$)")
+_WHERE_PREFIX_RE = re.compile(r"(?i)^where\s+")
+
 # 标题树推断（无书签 PDF 的兜底）
 # 兼容 OCR 把编号和标题粘在一起的写法（7Conclusion / 5.2Hardware），但避免把 3D Printing 误判为标题
 _NUM_HEADING_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2}){0,2})\.?\s*(?=[A-Z][a-z]{2,})([A-Z][^\n]{2,78})$")
@@ -106,14 +132,13 @@ def is_formula_line(line: str) -> bool:
     if not _MATH_HARD_RE.search(s):
         return False
     words = re.findall(r"[A-Za-z]{2,}", s)
-    if len(words) >= 9:
+    if len(words) >= 14:
         return False
-    # 正文叙述里带等号的句子：出现常见英文停用词即判非公式（如 "layers, produce outputs of dimension dmodel = 512."）
-    if len(words) >= 5 and any(w.lower() in _FORMULA_STOPWORDS for w in words):
-        # 排除 "max" / "min" / "sin" / "cos" 等函数内出现的短词干扰
-        prose = [w.lower() for w in words if w.lower() not in ("max", "min", "sin", "cos", "log", "exp", "softmax", "concat")]
-        if len(prose) >= 5 and any(w in _FORMULA_STOPWORDS for w in prose):
-            return False
+    # 正文叙述里带等号的句子：含较多英文停用词即判非公式（如 "layers, produce outputs of dimension dmodel = 512."）。
+    # 注意不能只按“英文单词个数”一刀切：lrate 公式里 model/step/warmup 这类变量名是正常数学内容。
+    stop = [w.lower() for w in words if w.lower() in _FORMULA_STOPWORDS]
+    if len(stop) >= 2 or (len(stop) == 1 and len(words) >= 5):
+        return False
     # 至少含一个数学结构：运算符/括号/上下标/希腊字母/函数
     if not re.search(r"[=≈≤≥≠±×÷∑∏∫√∞∂∇α-ωΑ-Ω]|[\(\)\[\]\{\}\^_/]", s):
         return False
@@ -127,12 +152,108 @@ _FORMULA_STOPWORDS = {
 }
 
 
-def _new_sets() -> Dict[str, set]:
-    return {"fig_pages": set(), "tab_pages": set(), "formula_pages": set(), "formula_keys": set()}
+def _new_sets() -> Dict[str, Any]:
+    return {"fig_pages": set(), "tab_pages": set(), "formula_pages": set(),
+            "formula_keys": set(), "fx": [], "_ln": 0}
 
 
-def _scan_line(st: Dict[str, Any], sets: Dict[str, set], pg: int, line: str) -> None:
+def _fx_balanced(t: str) -> bool:
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    for ch in t:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return False
+            stack.pop()
+    return not stack
+
+
+def _fx_complete(t: str) -> bool:
+    """公式块是否已经是完整表达式：括号配平，且末尾没有悬空运算符/未完成的函数名。"""
+    body = t.rstrip(" .;。；")
+    return _fx_balanced(t) and not _FX_DANGLE_RE.search(body)
+
+
+def _formula_candidate(line: str) -> str:
+    """把一行文本规整成公式候选；不是公式/噪声返回空串。"""
+    s = re.sub(r"\s+", " ", (line or "").strip())
+    if not s:
+        return ""
+    s = _EQ_NUM_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _WHERE_PREFIX_RE.sub("", s)
+    if not is_formula_line(s):
+        return ""
+    if not _FX_REL_RE.search(s):
+        return ""
+    if _CODE_LIKE_RE.search(s) or _BAD_FX_RE.search(s) or _PROSE_PAIR_RE.search(s):
+        return ""
+    return s
+
+
+def _merge_formula_cands(cands: List[Any], appendix_pg: int = 0) -> List[Any]:
+    """把相邻的公式候选行按连续性合并为完整公式块，再做完整性/去重/上限抽样。
+
+    cands 元素为 (page, line_no, text)，line_no 为页面内的物理行序号（同一页内递增）。
+    """
+    blocks: List[Dict[str, Any]] = []
+    cur: Dict[str, Any] = {}
+    for pg, ln, s in (cands or []):
+        cont = bool(_FX_START_CONT_RE.match(s))
+        if (cur and pg == cur["page"]
+                and ((ln == cur["last"] + 1 and (not _fx_complete(cur["text"]) or cont))
+                     or (cont and ln <= cur["last"] + 2))):
+            # 紧邻的续行（上一块没收尾），或单独以 = / + 等开头的续行公式（如多行推导的下一行）→ 合并
+            cur["text"] = cur["text"] + " " + s
+            cur["last"] = ln
+        else:
+            if cur:
+                blocks.append(cur)
+            cur = {"page": pg, "text": s, "last": ln}
+    if cur:
+        blocks.append(cur)
+
+    out: List[Any] = []
+    seen = set()
+    for b in blocks:
+        t = re.sub(r"\s+", " ", b["text"]).strip()
+        if len(t) < 4 or len(t) > 240:
+            continue
+        if re.match(r"^[=+−·*/^,)\]]", t) or not _fx_complete(t):
+            continue
+        if _CODE_LIKE_RE.search(t) or _PROSE_PAIR_RE.search(t) or _BAD_FX_RE.search(t):
+            continue
+        k = t.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append((int(b["page"]), t))
+    if appendix_pg and appendix_pg > 0:
+        # 附录是数学准备/推导，正文优先：正文够上限就全用正文，不够再用附录补足
+        main_fx = [x for x in out if x[0] < appendix_pg]
+        app_fx = [x for x in out if x[0] >= appendix_pg]
+        out = main_fx if len(main_fx) >= MAX_FORMULAS else (main_fx + app_fx)[:MAX_FORMULAS]
+    if len(out) > MAX_FORMULAS:
+        # 超上限时按整篇均匀抽样，避免长篇书籍只展示前几章、后半本一个公式都没有
+        step = len(out) / float(MAX_FORMULAS)
+        picked, last = [], -1
+        for i in range(MAX_FORMULAS):
+            j = min(len(out) - 1, int(round(i * step)))
+            if j <= last:
+                j = min(len(out) - 1, last + 1)
+            if j <= last:
+                break
+            picked.append(j)
+            last = j
+        out = [out[j] for j in picked]
+    return out
+
+
+def _scan_line(st: Dict[str, Any], sets: Dict[str, Any], pg: int, line: str) -> None:
     s = (line or "").strip()
+    sets["_ln"] = int(sets.get("_ln", 0)) + 1
     if not s:
         return
     if not st.get("references_start_page") and _REF_HEADING_RE.match(s):
@@ -147,34 +268,19 @@ def _scan_line(st: Dict[str, Any], sets: Dict[str, set], pg: int, line: str) -> 
         st["table_captions"].append({"page": pg, "label": s[:90]})
         sets["tab_pages"].add(pg)
         return
-    if is_formula_line(s):
-        sets["formula_pages"].add(pg)
-        st["formula_count"] = int(st.get("formula_count", 0)) + 1
-        norm = re.sub(r"\s+", " ", s)[:160]
-        key = norm.lower()
-        if key not in sets["formula_keys"] and len(st["formulas"]) < 80:
-            sets["formula_keys"].add(key)
-            st["formulas"].append({"page": pg, "raw": norm})
+    fx = _formula_candidate(s)
+    if fx:
+        sets["fx"].append((int(pg), int(sets.get("_ln", 0)), fx))
 
 
-def _finalize(st: Dict[str, Any], sets: Dict[str, set], max_caps: int = 60) -> Dict[str, Any]:
+def _finalize(st: Dict[str, Any], sets: Dict[str, set], max_caps: int = MAX_CAPTIONS) -> Dict[str, Any]:
     st["figure_pages"] = sorted(sets["fig_pages"])
-    st["formula_pages"] = sorted(sets["formula_pages"])
-    # 公式片段去重（跨页重复只保留首次）并限制条数
-    seen_f = set()
-    out_f = []
-    for it in st.get("formulas") or []:
-        raw = str(it.get("raw", "")).strip()
-        k = raw.lower()
-        if not raw or k in seen_f:
-            continue
-        seen_f.add(k)
-        out_f.append({"page": int(it.get("page", 0) or 0), "raw": raw})
-        if len(out_f) >= 60:
-            break
+    # 公式：相邻候选行先合并成完整公式块，再校验完整性/去重/封顶；展示条数 = 实际条数
+    merged = _merge_formula_cands(sets.get("fx") or [], int(st.get("appendix_start_page", 0) or 0))
+    out_f = [{"page": pg, "raw": raw} for pg, raw in merged]
     st["formulas"] = out_f
-    if out_f:
-        st["formula_count"] = len(out_f)
+    st["formula_count"] = len(out_f)
+    st["formula_pages"] = sorted({int(x["page"]) for x in out_f})
     # 去重并限制条数
     for key in ("figure_captions", "table_captions"):
         seen = set()
@@ -256,10 +362,13 @@ def merge_structure(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, An
     e = extra or {}
     out = empty_structure()
     out["tables"] = list(b.get("tables") or [])
-    # 公式片段：保留 base（PDF 解析）里已带 latex 的结果，缺失时用文本统计结果补齐
+    # 公式：base（PDF 解析/登记表）里的结果为准；只有 base 完全没有公式时才用文本块统计兜底。
+    # 之前把两路结果直接拼接，导致 /doc_pages 每次请求都把 Chroma 文本块里重扫出的行级碎片
+    # 追加进已清洗的公式列表（条数变多、代码行混回、与前端展示不一致）。
     seen_f = set()
     formulas = []
-    for it in list(b.get("formulas") or []) + list(e.get("formulas") or []):
+    src_formulas = list(b.get("formulas") or []) or list(e.get("formulas") or [])
+    for it in src_formulas:
         if not isinstance(it, dict):
             continue
         raw = str(it.get("raw", "")).strip()
@@ -276,7 +385,7 @@ def merge_structure(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, An
         if it.get("scanned"):
             item["scanned"] = True
         formulas.append(item)
-        if len(formulas) >= 60:
+        if len(formulas) >= MAX_FORMULAS:
             break
     out["formulas"] = formulas
     for key in ("table_captions", "figure_captions"):
@@ -288,7 +397,7 @@ def merge_structure(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, An
                 continue
             seen.add(k)
             merged.append(it)
-        out[key] = merged[:60]
+        out[key] = merged[:MAX_CAPTIONS]
     for key in ("figure_pages", "formula_pages"):
         out[key] = sorted(set(int(x) for x in list(b.get(key) or []) + list(e.get(key) or []) if x))
     out["formula_count"] = (
@@ -379,12 +488,44 @@ def _clean_ref_entry(s: str) -> str:
     return t.strip(" .;,")
 
 
+_REF_HEAD_ANY_RE = re.compile(r"(?i)(?:^|\s)(?:references|bibliography)\b")
+_REF_HEAD_NEXT_RE = re.compile(r"^\s*(?:[:：]\s*)?(?:\[\d{1,3}\]|\d{1,3}\.\s+[A-Z]|[A-Z][A-Za-z\u00C0-\u024F'’\-]+,\s+[A-Z]\.)")
+
+
+def _cut_from_ref_heading(text: str) -> str:
+    """起始页页首可能是正文/表格（如 Table 4 在 References 标题上方）：从最后一个像参考文献
+    标题（其后紧跟 [1] / 作者姓+首字母）的 References/Bibliography 处截断，避免把标题上方
+    的表格行当成参考文献条目。找不到则原样返回。"""
+    cut = -1
+    for m in _REF_HEAD_ANY_RE.finditer(text or ""):
+        tail = (text or "")[m.end():m.end() + 60]
+        if _REF_HEAD_NEXT_RE.match(tail):
+            cut = m.end()
+    return text[cut:].lstrip() if cut >= 0 else text
+
+
+_REF_END_LINE_RE = re.compile(r"^\s*(?:\d{1,2}(?:\.\d+)*\s+[A-Z][A-Za-z]|(?:Appendix|Appendices|Supplementary)\b)")
+
+
+def _cut_before_next_heading(text: str) -> str:
+    """参考文献与下一节同页时（如 References 结束后紧接 "12 Attention Visualizations"），
+    在下一节标题行处截断，避免最后一条参考文献吞入后文。"""
+    lines = (text or "").splitlines()
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or s.startswith("["):
+            continue
+        if len(s) <= 90 and _REF_END_LINE_RE.match(s):
+            return "\n".join(lines[:i])
+    return text
+
+
 def parse_reference_entries(
     pages_map: Dict[int, List[str]],
     start_page: int,
     end_page: int = 0,
     max_entries: int = 1500,
-    max_chars: int = 240,
+    max_chars: int = 420,
 ) -> List[Dict[str, Any]]:
     """从参考文献起始页起逐条抽取参考文献，返回 [{n, text, page}]。
 
@@ -398,12 +539,34 @@ def parse_reference_entries(
     if not pages:
         return []
     segs: List[tuple] = []
-    for pg in pages:
-        raw = " ".join(str(c) for c in (pages_map.get(pg) or []))
+    for k, pg in enumerate(pages):
+        raw = "\n".join(str(c) for c in (pages_map.get(pg) or []))
+        if segs:
+            # 后续页若以“标题式短语”开头（如 "Attention Visualizations"），说明已进入正文/附录，停止收集
+            for _ln in raw.splitlines():
+                _s = _ln.strip()
+                if _s:
+                    if len(_s) <= 60 and re.match(r"^[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,5}$", _s) \
+                            and not re.match(r"^(?:Table|Figure|Fig\.|References|Bibliography)\b", _s):
+                        raw = ""
+                    break
+            if not raw.strip():
+                break
         raw = re.sub(r"《第 \d+ 页》[：:]?", " ", raw)
+        if k == 0:
+            raw = _cut_from_ref_heading(raw)
+        raw = _cut_before_next_heading(raw)
         raw = re.sub(r"(?m)^\s*\d{1,3}\s*\|\s*(?:Bibliography|References)\s*$", " ", raw)
         raw = re.sub(r"(?i)\b(?:Bibliography|References)\b", " ", raw)
         t = re.sub(r"\s+", " ", raw).strip()
+        if t and segs:
+            # 参考文献区结束后的正文/图表页（如 "12 Attention Visualizations ..."）不纳入抽取，
+            # 避免最后一条参考文献把下一页开头吞进来
+            head = t[:160]
+            if re.match(r"^\s*(?:\d{1,2}(?:\.\d+)*\s+[A-Z][A-Za-z]|(?:Appendix|Appendices|Acknowledge?ments?)\b)", head) \
+                    and len(_REF_NUM_MARK_RE.findall(t[:500])) < 3 \
+                    and not _REF_AY_START_RE.search(t[:40]):
+                break
         if t:
             segs.append((pg, t))
     if not segs:

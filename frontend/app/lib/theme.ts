@@ -277,7 +277,7 @@ export const CSS = `
 .pp-parse-tb{margin-top:4px;background:#fff;border:1px solid #e8edf7;border-radius:8px;padding:5px 8px}
 .pp-parse-tag{display:inline-block;background:#eef3ff;color:#3558d6;border-radius:6px;padding:1px 6px;margin:2px 4px 2px 0;font-size:11.5px}
 .pp-parse-tr{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:#4a5568;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pp-parse-caps{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px}
+.pp-parse-caps{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;max-height:150px;overflow-y:auto}
 .pp-parse-toc{margin:4px 0 2px;max-height:180px;overflow-y:auto;border:1px solid #e8edf7;border-radius:8px;background:#fff;padding:3px}
 .pp-parse-toc-item{display:flex;align-items:baseline;gap:6px;width:100%;text-align:left;background:transparent;border:none;cursor:pointer;font-size:11.8px;line-height:1.75;color:#33415c;padding:1px 6px;border-radius:4px}
 .pp-parse-toc-item:hover{background:#eef3ff;color:#2f54eb}
@@ -289,6 +289,7 @@ export const CSS = `
 .pp-parse-tbwrap{overflow-x:auto;margin-top:4px}
 .pp-parse-table{border-collapse:collapse;font-size:11.2px;color:#3f4a5c;min-width:60%}
 .pp-parse-table td{border:1px solid #e3e9f5;padding:2px 6px;vertical-align:top;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:#fff}
+.pp-parse-table th{border:1px solid #e3e9f5;padding:2px 6px;text-align:left;background:#f3f6fc;color:#2b3a55;font-weight:600;white-space:nowrap}
 .pp-parse-err{color:#dc2626}
 .pp-parse-sub{margin-top:3px}
 .pp-parse-sub>summary{cursor:pointer;color:#3558d6;font-weight:600}

@@ -70,11 +70,11 @@ _TOOL_CATALOG = """可用工具（tool 名 + 参数）：
 3. python_eval(code: string)  受限沙箱执行一个 Python 表达式（算术、math/statistics 白名单函数、列表/下标）。做指标换算、百分比、均值方差时用；只能写单个表达式，不能赋值、不能 import。
 4. cite_check(refs: string[])  把参考文献名与本地已入库文献白名单比对，返回真实存在/疑似伪造。
 5. search_arxiv(query, category?)  arXiv 检索最新论文。
-6. citation_graph(doc_name)  生成引用图谱，挖掘基石论文。
-7. generate_review(topic)  基于本地文献生成领域综述。
+6. citation_graph(doc_name?, doc_names?)  生成引用图谱并挖掘基石论文；已选多篇时把全部文献名放进 doc_names 一次调用（不要按篇拆开）。
+7. generate_review(topic, doc_names?)  基于本地文献生成领域综述；已选多篇时把全部文献名放进 doc_names 一起综述。
 8. generate_framework(idea)  根据 idea 生成论文框架 + References + Mermaid + TikZ。
 9. translate_academic(text)  中译英（学术风格）。
-10. future_work(doc_name)  提取 Future Work 并过滤已解决方向。"""
+10. future_work(doc_name?, doc_names?)  提取 Future Work、按时间线过滤已解决方向；多篇一起时放进 doc_names。"""
 
 _PLAN_SYSTEM = """你是 PaperPilot 的任务规划器 Planner。把用户请求拆成 1~3 个工具步骤，只输出 JSON。
 {catalog}
@@ -460,6 +460,36 @@ def _is_meta_like(message: str) -> bool:
 
 def _caption_like(message: str) -> bool:
     return bool(_CAPTION_RE.search(message or ""))
+
+
+_FUTURE_Q_RE = re.compile(
+    r"(未来(?:的)?(?:研究|工作|方向|发展|可以|能|怎么|如何|趋势|该)|"
+    r"后续(?:研究|工作|方向)|下一步(?:研究|工作)|"
+    r"还有哪些(?:问题|方向|未解决|可以研究)|"
+    r"研究空白|尚未解决|待解决|可以进一步|进一步(?:研究|探索|改进)|"
+    r"future\s*work|future\s*directions?|open\s*(?:problems|questions))", re.I)
+_REVIEW_Q_RE = re.compile(
+    r"(写.{0,8}(?:一段|一篇|个)?\s*(?:文献)?综述|"
+    r"(?:文献)?综述(?!里|中|的|指出|提到|部分|章节)|"
+    r"研究现状|"
+    r"(?:这两篇|两篇|这些|多篇|全部).{0,10}(?:综合(?:起来)?|综述|整体(?:介绍|总结|分析))|"
+    r"literature\s+review)", re.I)
+# 中译英（学术风格）：必须在元信息/检索路由之前拦截，否则“中文摘要”里的“摘要”会被当元信息题
+_TRANSLATE_Q_RE = re.compile(
+    r"(?:中译英|中文.{0,8}(?:翻译|译)(?:成|为|作)?\s*(?:学术)?英|"
+    r"(?:翻译|译)(?:成|为|作)?\s*(?:一段|一份|一篇)?\s*(?:学术)?英文|"
+    r"翻译.{0,10}学术(?:英文|英语)|"
+    r"translate.{0,40}\b(?:into|to)\s+(?:academic\s+)?english)", re.I)
+
+
+def _translate_text(message: str) -> str:
+    """从“把下面这段中文摘要翻译成学术英文：<正文>”里取出待译正文。"""
+    m = message or ""
+    parts = re.split(r"[：:]", m, maxsplit=1)
+    if len(parts) == 2 and parts[1].strip():
+        return parts[1].strip().strip("“”\"'")
+    t = _TRANSLATE_Q_RE.sub("", m)
+    return re.sub(r"^(?:请|帮我|帮忙|把|将|下面|以下|这段|一段|的|中文|摘要|文字|内容)+", "", t).strip() or m.strip()
 
 
 def _is_offtopic_request(message: str) -> bool:
@@ -1098,6 +1128,25 @@ def _bm25_tokens(text: str) -> List[str]:
     return toks
 
 
+_QUERY_CORE_FILLER_RE = re.compile(
+    r"(请问|请帮我|帮我|帮忙|告诉我|给我|介绍一下|介绍|讲解一下|讲解|讲一下|讲讲|说说|说一下|"
+    r"总结一下|总结|概括一下|概括|分析一下|分析|关于|有关|针对|对于|文献中|论文中|书中|本文|"
+    r"这篇论文|这篇文献|这本书|该文献|里面|当中|的内容|内容|的部分|部分|章节|小节|是什么|有哪些|"
+    r"有什么|是怎么|怎么|如何|为什么|为何|是否|能不能|可不可以|哪些|哪几|哪一|哪个|哪里|在哪|"
+    r"是多少|有多少|多少|什么|一下|问题|知识|方面|"
+    r"相关|主要|大概|简要|吗|呢|啊|呀|吧|的|了|和|与|及|在|中|里|是|有)")
+
+
+def _query_core(text: str) -> str:
+    """取问题里的实词核心（去掉“关于/内容/怎么/是什么”等虚词），用于判断主题词是否真的出现在原文。"""
+    s = re.sub(r"[\s？?！!。，,、；;：:（）()《》“”\"']+", "", str(text or "").lower())
+    prev = None
+    while prev != s:
+        prev = s
+        s = _QUERY_CORE_FILLER_RE.sub("", s)
+    return s.strip()
+
+
 def _build_bm25_index(deps: Dict[str, Any], collection: Any, docs: List[str], where: Dict[str, Any]) -> Dict[str, Any]:
     """按当前文献范围构建 BM25 倒排（带缓存；文献库块数变化时自动重建）。"""
     cache = deps.setdefault("_bm25_cache", {})
@@ -1304,6 +1353,104 @@ def _page_text_from_collection(collection: Any, doc: str, page: Any,
     return out
 
 
+_ROW_SYNONYMS = (
+    ("自注意力", ("self-attention",)),
+    ("多头", ("multi-head",)),
+    ("循环", ("recurrent", "rnn", "lstm")),
+    ("卷积", ("convolution",)),
+    ("前馈", ("feed-forward", "feed forward", "ffn")),
+    ("位置编码", ("positional encoding",)),
+)
+
+
+def _table_row_score(row_name: str, question: str) -> int:
+    rn = (row_name or "").lower().strip()
+    q = (question or "").lower()
+    if not rn:
+        return 0
+    key = re.sub(r"\(.*?\)", "", rn).strip()
+    if rn in q:
+        return 5
+    if len(key) >= 4 and key in q:
+        return 4
+    for inner in re.findall(r"\((.*?)\)", rn):
+        if len(inner.strip()) >= 2 and inner.strip() in q:
+            return 3
+    for zh, ens in _ROW_SYNONYMS:
+        if zh in q:
+            if rn in ens:
+                return 4
+            if any(e in rn for e in ens):
+                return 3
+    return 0
+
+
+def _norm_expr(s: str) -> str:
+    """复杂度/公式表达式归一：统一 ² → 2、·/× → *、去 ^ 与空格，便于字符串比对。"""
+    t = (s or "").lower().replace("²", "2").replace("·", "*").replace("×", "*").replace("−", "-")
+    return t.replace("^", "").replace(" ", "").replace("\u2009", "")
+
+
+def _table_focus_rows(grid: Any, question: str) -> List[tuple]:
+    """重点行：优先取问题点名的行（Self-Attention / Transformer (big) …），否则取最后 2 行（作者自提模型）。"""
+    if not isinstance(grid, dict):
+        return []
+    header = [str(h or "").strip() for h in (grid.get("header") or [])]
+    rows = [[str(c if c is not None else "").strip() for c in r] for r in (grid.get("rows") or [])]
+    rows = [r for r in rows if r and r[0]]
+    if not rows:
+        return []
+    scored = [(_table_row_score(r[0], question), r) for r in rows]
+    best = max((s for s, _ in scored), default=0)
+    named = [r for s, r in scored if best > 0 and s == best]
+    if not named:
+        named = rows[-2:] if len(rows) > 2 else rows
+    out: List[tuple] = []
+    for r in named:
+        cells = []
+        for i, val in enumerate(r):
+            col = header[i] if i < len(header) else f"列{i + 1}"
+            cells.append((col, val))
+        out.append((r[0], cells))
+    return out
+
+
+def _table_focus_text(focus: List[tuple]) -> str:
+    if not focus:
+        return ""
+    lines = ["【重点行逐列数值（逐格照抄，不得遗漏或改动；未给出=原表该格为空）】"]
+    for row_name, cells in focus:
+        parts = [f"{col}={val}" for col, val in cells[1:]] or [f"{col}={val}" for col, val in cells]
+        lines.append(f"- {row_name}：" + " ｜ ".join(parts))
+    return "\n".join(lines)
+
+
+def _table_focus_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
+    """表格重点行数值校验：问题点名的行（或作者模型行）里的数字与复杂度表达式必须全部出现在回答中。"""
+    focus = ctx.get("_table_focus") or []
+    if not focus:
+        return []
+    body = answer or ""
+    norm_body = _norm_expr(body)
+    missing: List[str] = []
+    for row_name, cells in focus:
+        for col, val in cells:
+            v = str(val or "").strip()
+            if not v or v == "未给出":
+                continue
+            if re.fullmatch(r"\d+(?:\.\d+)?", v):
+                if not re.search(rf"(?<![\d.]){re.escape(v)}(?!\d)", body):
+                    missing.append(f"{row_name} 的「{col}」= {v}")
+            elif re.fullmatch(r"O\([^)]*\)", v.replace(" ", "")) and re.search(r"complex|复杂度", col, re.I):
+                if _norm_expr(v) not in norm_body:
+                    missing.append(f"{row_name} 的「{col}」= {v}")
+    if missing:
+        return ["表格重点行数值遗漏或写错：" + "；".join(missing[:6])
+                + "。请按参考内容里的【重点行逐列数值】逐格照抄（列与值一一对应），原文没有的列写“未给出”，"
+                  "不要漏列，也不要把一列的值套到另一列"]
+    return []
+
+
 def _caption_result(deps: Dict[str, Any], docs: List[str], message: str,
                     ctx: Dict[str, Any], lim: int) -> Dict[str, Any] | None:
     """图表题号定位：Table 2 / Figure 1 → 登记表题注页 → 取该页原文（题号不是页码）。"""
@@ -1330,17 +1477,28 @@ def _caption_result(deps: Dict[str, Any], docs: List[str], message: str,
         caption = _snippet(re.sub(r"\s+", " ", h["label"]).strip(), 200)
         body = _page_text_from_collection(deps["collection"], h["source"], h["page"])
         grid_md = ""
+        grid_obj: Any = None
         if is_table:
             st = ((reg.get(h["source"]) or {}).get("structure") or {})
             for t in (st.get("tables") or []):
                 if int(t.get("page") or 0) == int(h["page"]) and isinstance(t.get("grid"), dict):
+                    grid_obj = t["grid"]
                     grid_md = str(t["grid"].get("markdown") or "").strip()
                     break
         if grid_md:
+            focus = _table_focus_rows(grid_obj, message)
+            focus_txt = _table_focus_text(focus)
             text = (f"《图表题注定位》{caption}\n"
                     f"【表格重建（按 PDF 坐标对齐列，逐列对应；未给出=原表该格为空）】\n{grid_md}")
+            if focus_txt:
+                text += "\n" + focus_txt
             _push_chunk(ctx, h["source"], str(h["page"]), text)
             chunks.append({"source": h["source"], "page": str(h["page"]), "text": text})
+            if focus:
+                ctx["_table_focus"] = focus
+                ctx["_table_page"] = str(h["page"])
+                ctx["_table_grid_md"] = grid_md
+                ctx["_table_caption"] = caption
         else:
             text = f"《图表题注定位》{caption}；该页原文：{_snippet(body, lim)}"
             _push_chunk(ctx, h["source"], str(h["page"]), text)
@@ -1353,7 +1511,9 @@ def _caption_result(deps: Dict[str, Any], docs: List[str], message: str,
     return {"chunks": chunks, "count": len(chunks), "query": message,
             "retrieval": "图表题注定位（题注→原文页）",
             "hint": "图表编号已按题注定位到原文页：有【表格重建】时优先依据该行列对齐表作答（逐列给值、空列写未给出），"
-                    "没有重建时只依据该页原文；引用其 [Page X]，Table/Figure 后的编号不是页码，不要引用无关页"}
+                    "没有重建时只依据该页原文；参考内容末尾的【重点行逐列数值】是逐格转录的权威数值，"
+                    "回答里必须把其中每个数值都按列写出来（漏一个都算错，禁止说某列未给出而实际原表有值）；"
+                    "引用其 [Page X]，Table/Figure 后的编号不是页码，不要引用无关页"}
 
 
 def _meta_result(deps: Dict[str, Any], docs: List[str], message: str,
@@ -1385,9 +1545,17 @@ def _meta_result(deps: Dict[str, Any], docs: List[str], message: str,
     if not chunks:
         return None
     ctx["_served"] = len(ctx["chunks"])
+    ctx["_meta_mode"] = True
+    ctx["_meta_docs"] = list(docs)
+    if len(docs) > 1:
+        hint = ("参考内容包含 " + str(len(docs)) + " 篇已选文献的元数据：必须逐篇分别作答（每篇以《标题》开头标明属于哪篇），"
+                "每篇给出标题、作者、机构（该篇元数据没有机构就写“该篇未提供机构”），不得只答其中一篇；"
+                "每篇结论标注 [Page 1]；不得回答未找到，也不要补充元数据里没有的机构或人名")
+    else:
+        hint = "元数据已给出：直接据此回答并标注 [Page 1]；不得回答未找到，也不要补充元数据里没有的机构或人名"
     return {"chunks": chunks, "count": len(chunks), "query": message,
             "retrieval": "文献元数据（标题/作者/机构/年份/摘要）",
-            "hint": "元数据已给出：直接据此回答并标注 [Page 1]；不得回答未找到，也不要补充元数据里没有的机构或人名"}
+            "hint": hint}
 
 
 # 结构信息题：这本书多少章 / 附录从哪页开始 / 参考文献多少条从哪页 / 全书多少页
@@ -1658,6 +1826,72 @@ def _dataset_result(deps: Dict[str, Any], docs: List[str], message: str,
                     + str(len(labels)) + " 个），问“哪个”也要列全，不要只答一个。"}
 
 
+_TABLE_TOPIC_RULES = (
+    (re.compile(r"复杂度|complexity", re.I), re.compile(r"complexity|复杂度", re.I)),
+    (re.compile(r"bleu", re.I), re.compile(r"bleu", re.I)),
+    (re.compile(r"参数量|参数规模|模型大小|\bparams?\b|parameters?", re.I), re.compile(r"parameter|参数量|model size", re.I)),
+    (re.compile(r"训练成本|算力|\bflops?\b|计算成本", re.I), re.compile(r"flop|training cost", re.I)),
+)
+
+
+def _table_topic_result(deps: Dict[str, Any], docs: List[str], message: str,
+                        ctx: Dict[str, Any], lim: int) -> Dict[str, Any] | None:
+    """指标类问题（复杂度/BLEU/参数量/训练成本）自动定位到对应表格，注入重建网格 + 重点行逐格数值。"""
+    if len(docs) != 1:
+        return None
+    q = message or ""
+    pat = None
+    for q_re, cap_re in _TABLE_TOPIC_RULES:
+        if q_re.search(q):
+            pat = cap_re
+            break
+    if pat is None:
+        return None
+    reg = _registry(deps)
+    d = docs[0]
+    st = ((reg.get(d) or {}).get("structure") or {})
+    hit = None
+    for cap in (st.get("table_captions") or []):
+        lab = str(cap.get("label") or "")
+        if pat.search(lab):
+            hit = {"source": d, "page": int(cap.get("page") or 0), "label": lab}
+            break
+    if not hit:
+        return None
+    grid_obj = None
+    for t in (st.get("tables") or []):
+        if int(t.get("page") or 0) == int(hit["page"]) and isinstance(t.get("grid"), dict):
+            grid_obj = t["grid"]
+            break
+    if not grid_obj:
+        return None
+    grid_md = str(grid_obj.get("markdown") or "").strip()
+    if not grid_md:
+        return None
+    caption = _snippet(re.sub(r"\s+", " ", hit["label"]).strip(), 200)
+    focus = _table_focus_rows(grid_obj, q)
+    focus_txt = _table_focus_text(focus)
+    text = (f"《表格指标定位》{caption}\n"
+            f"【表格重建（按 PDF 坐标对齐列，逐列对应；未给出=原表该格为空）】\n{grid_md}")
+    if focus_txt:
+        text += "\n" + focus_txt
+    _push_chunk(ctx, d, str(hit["page"]), text)
+    ctx["_served"] = len(ctx["chunks"])
+    ctx["_table_topic_mode"] = True
+    if focus:
+        ctx["_table_focus"] = focus
+        ctx["_table_page"] = str(hit["page"])
+        ctx["_table_grid_md"] = grid_md
+        ctx["_table_caption"] = caption
+    return {"chunks": [{"source": d, "page": str(hit["page"]), "text": text}],
+            "count": 1, "query": message,
+            "retrieval": "表格指标定位（指标→题注→重建表）",
+            "hint": "问题问的是表格里的某个指标（复杂度/BLEU/参数量/训练成本），已定位到原文表格并给出重建网格："
+                    "必须依据【重点行逐列数值】逐格给出数值（每个数值都要出现，列与值一一对应），"
+                    "复杂度表达式照抄原表（如 O(n2 · d) 写作 O(n²·d)），禁止自行推导或改写；"
+                    f"引用其 [Page {hit['page']}]"}
+
+
 def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     deps = ctx["deps"]
     ctx.pop("_low_rel", None)
@@ -1677,6 +1911,11 @@ def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     # 图表题号→题注页原文；章节→目录起止页与小节；作者/机构/标题/摘要→元数据。
     if _caption_like(mq):
         res = _caption_result(deps, docs, mq, ctx, lim)
+        if res:
+            return res
+    # 指标类问题（复杂度/BLEU/参数量/训练成本）未点名表号时，按题注关键词自动定位到表格
+    if len(docs) == 1 and any(q_re.search(mq) for q_re, _ in _TABLE_TOPIC_RULES):
+        res = _table_topic_result(deps, docs, mq, ctx, lim)
         if res:
             return res
     # 数据集类问题：整篇扫描所有数据集并各取一页（问“哪个数据集”也要列全，不能只答一个）
@@ -1841,24 +2080,48 @@ def _tool_search_local(args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
     out = [{"source": c["source"], "page": c["page"], "text": _snippet(c["text"], lim)} for c in new_items]
     method = "Dense+BM25 混合检索（RRF 融合 + 词项覆盖重排）" if hybrid_on else "Dense 检索"
     # 低相关兜底：问题检索词（中文二元组 + 英文/数字/扩展词）在召回片段里一个都没出现 → 不硬答
+    core = _query_core(query)
+    core_terms = list(dict.fromkeys(_bm25_tokens(core))) if core else []
+    ctx["_query_core"] = core
     low_rel = False
     if out:
         q_terms = list(dict.fromkeys(_bm25_tokens(search_q)))[:24]
+        blob = " ".join(str(c.get("text") or "").lower() for c in new_items)
+        # 中文问法扩展出的“具体概念”英文词（如 自注意力→self-attention）：命中任一 → 主题确实在片段里；
+        # 只由“计算/问题/方法”等泛词扩展出的英文词不算依据（否则“量子计算”会被 compute 误判成有内容）
+        _generic_src = ("计算", "问题", "方法", "结果", "作用", "影响", "意义", "原因", "为什么", "例子", "示例",
+                        "定义", "含义", "过程", "流程", "步骤", "应用", "测试", "实验", "性能", "评估",
+                        "总结", "结论", "内容", "结构")
+        anchors: List[str] = []
+        for zh, en in _QUERY_EXPAND:
+            if zh in (query or "").lower() and zh not in _generic_src:
+                anchors += [t for t in en.split() if len(t) >= 3]
+        anchor_hit = any(t in blob for t in anchors)
         if q_terms:
             best = 0.0
             for c in new_items:
                 low = str(c.get("text") or "").lower()
                 hit = sum(1 for t in q_terms if t in low)
                 best = max(best, hit / len(q_terms))
-            if best <= 0.0:
+            core_hit = 0.0
+            if core_terms:
+                if core and core in blob:
+                    core_hit = 1.0
+                else:
+                    for c in new_items:
+                        low = str(c.get("text") or "").lower()
+                        core_hit = max(core_hit, sum(1 for t in core_terms if t in low) / len(core_terms))
+            absent_confident = bool(core) and core not in blob and not anchor_hit and core_hit < 0.5
+            if best <= 0.0 or absent_confident:
                 low_rel = True
     if low_rel:
         ctx["_low_rel"] = True
         return {"chunks": out, "count": len(out), "query": query,
                 "retrieval": (method if not err else "Dense 检索（BM25 降级）") + "；低相关提示",
-                "hint": "检索片段与问题关键词字面重合很少（可能只是中文换了问法，也可能确实与文献无关）："
-                        "先通读参考内容——只要能据此作答（可概括、可跨页归纳），就直接据原文回答并在关键句末标 [Page X]；"
-                        "只有参考内容确实与问题无关时才回答“未在文献中找到相关数据。”，不要硬答，也不要编造内容或页码"}
+                "hint": "检索片段与问题主题词（“" + (core or "问题关键词") + "”）几乎没有字面重合，文献很可能没有涉及这个主题："
+                        "先通读参考内容——只有原文确实出现了该主题或直接相关的内容时，才据原文作答并在关键句末标 [Page X]；"
+                        "若原文没有涉及，整条回答只输出这一句“未在文献中找到相关数据。”（不要道歉、不要概括其它无关内容、不要带任何 [Page X]）；"
+                        "严禁凭常识/背景知识介绍文献之外的内容（如教材常识、外部算法介绍），也不要把常识内容硬挂到检索页码上"}
     return {"chunks": out, "count": len(out), "query": query,
             "retrieval": method if not err else "Dense 检索（BM25 降级）",
             "hint": "引用片段时请使用 page 字段作为 [Page X] 来源" + (f"；query 检索异常: {err}" if err else "")}
@@ -1916,7 +2179,7 @@ def _dispatch_tool(name: str, args: Dict[str, Any], ctx: Dict[str, Any]) -> Dict
         fn = ctx["deps"].get("legacy_tool")
         if not callable(fn):
             return {"error": "legacy_tool 未注入"}
-        res = fn(name, args, ctx["default_doc"])
+        res = fn(name, args, ctx["default_doc"], ctx.get("target_docs") or [])
         return res if isinstance(res, dict) else {"result": res}
     return {"error": f"未知工具 {name}"}
 
@@ -1971,7 +2234,7 @@ def _context_text(ctx: Dict[str, Any]) -> str:
     deps = ctx["deps"]
     fmt = deps.get("format_rag_context")
     lim = int(_cfg(deps, "agent_chunk_chars"))
-    if ctx.get("_caption_mode"):
+    if ctx.get("_caption_mode") or ctx.get("_table_topic_mode"):
         lim = max(lim, 2200)  # 表格重建的 markdown 表较长，不能截半张表
     lines = []
     for c in ctx["chunks"][:14]:
@@ -1986,13 +2249,21 @@ def _context_text(ctx: Dict[str, Any]) -> str:
     return "\n\n".join(lines)
 
 
-def _tool_digest(trace: List[Dict[str, Any]], limit: int = 1200) -> str:
+def _tool_digest(trace: List[Dict[str, Any]], limit: int = 1400) -> str:
     parts = []
     for t in trace:
         if t["tool"] in ("search_local", "read_pages"):
             continue
-        s = json.dumps(t.get("result"), ensure_ascii=False)
-        parts.append(f"- {t['tool']} → {s[:limit]}")
+        res = t.get("result")
+        if t["tool"] == "citation_graph" and isinstance(res, dict) and res.get("report"):
+            # 图谱工具只给 report 文本，避免模型拿 summary/pillars 按文献重复拼两遍
+            res = {"report": res.get("report"), "note": res.get("note")}
+        elif t["tool"] in ("generate_review", "future_work") and isinstance(res, dict):
+            # 综述/未来工作：优先保留正文与 page_map（页码→文献），便于模型按文献归属引用
+            res = {k: res.get(k) for k in ("review", "future_work", "page_map", "timeline", "docs") if k in res}
+        cap = max(limit, 2800) if t["tool"] in ("generate_review", "future_work", "citation_graph", "ref_quality", "ref_drill") else limit
+        s = json.dumps(res, ensure_ascii=False)
+        parts.append(f"- {t['tool']} → {s[:cap]}")
     return "\n".join(parts)
 
 
@@ -2036,6 +2307,8 @@ def _build_answer_messages(ctx: Dict[str, Any], trace: List[Dict[str, Any]]) -> 
                    "或“没有两篇具体文献内容”；某篇确实没有对应内容时，先写清该篇实际讲了什么，再如实说“该篇未涉及…”，"
                    "并保留该篇的页码；"
                    "忽略历史对话里助手曾说过的“未找到 v7/未找到该文献”之类说法；"
+                   "但若本轮工具结果是 citation_graph / generate_review / future_work 这类跨文献全局结果，"
+                   "则按全局结果输出一份即可，不要按文献拆成重复的两份；"
                    "只使用【参考内容】里给出的信息，不要编造档案外的细节。")
     elif len(orig_docs) > 1 and ctx["target_docs"]:
         d0 = ctx["target_docs"][0]
@@ -2052,18 +2325,32 @@ def _build_answer_messages(ctx: Dict[str, Any], trace: List[Dict[str, Any]]) -> 
                  "③本模式下全文最多允许 " + str(max(2, len(labels))) + " 个页码，"
                  "不受前面“整个回答最多 3 个”的限制，但其它规则照旧；"
                  "④只列参考内容里出现过的数据集，不要补充参考内容以外的数据集，也不要写“未在文献中找到”。")
-    elif ctx.get("_caption_mode"):
-        multi = ("\n【表格题作答模式】用户问的是某张表格（Table N / 表 N）。要求："
-                 "①用户点名了具体模型/行/列就只答这些；用户没有点名时（如“Table 2 里 BLEU 是多少？”），"
-                 "只准回答原文表格最后 2 个模型行（通常是作者自己提出的模型/最佳结果），"
-                 "严禁逐行罗列前人的对比模型，整条回答控制在 4 行以内；"
-                 "②必须按表头列顺序把每行数值对齐到列（BLEU 的 EN-DE / EN-FR、Training Cost 的 EN-DE / EN-FR），"
-                 "同一行不同列给出各自原文数值，严禁把一列的值复制到另一列，也不要因为少一个数就重复相邻列；"
-                 "③原表某列没有数值就写“未给出”；④引用该表所在页 [Page X]。")
-    if not ctx.get("chunks"):
+    elif ctx.get("_caption_mode") or ctx.get("_table_topic_mode"):
+        multi = ("\n【表格题作答模式】用户问的是某张表格（Table N / 表 N）或表内指标（复杂度 / BLEU / 参数量 / 训练成本）。要求："
+                 "①参考内容末尾的【重点行逐列数值】是逐格转录的权威数值，回答必须把其中每个数值都写出来（按列对齐），"
+                 "漏一个都算错，也不得把一列的值复制到另一列；"
+                 "②用户点名了具体模型/行就只答这些；用户没有点名时只答最后 2 个模型行（作者自提模型/最佳结果），"
+                 "复杂度题只答对应行（如 Self-Attention），整条回答控制在 4 行以内；"
+                 "③复杂度表达式照抄原表（如 O(n2 · d) 写作 O(n²·d)），严禁自行推导或改写复杂度；"
+                 "④原表某列没有数值就写“未给出”；⑤引用该表所在页 [Page X]。")
+    _tool_ok = [t for t in trace if t.get("ok") and t.get("tool") not in (
+        "search_local", "read_pages", "cite_check", "python_eval")]
+    if not ctx.get("chunks") and not _tool_ok:
         multi += ("\n【无可用检索内容】本轮没有检索到任何文献片段（可能该文献尚未解析完成、为扫描件，或问题与文献无关）。"
                   "若用户问的是文献内容，请回答“当前文献暂无可用文本片段（可能尚未完成解析或为扫描件），"
                   "请确认已上传并完成解析后再试。”，不要编造任何内容与页码；若问题明显与学术无关，按规则 5 回答。")
+    elif not ctx.get("chunks") and _tool_ok:
+        multi += ("\n【工具结果模式】本轮没有检索片段，但工具已成功返回结果（见【工具结果摘要】）："
+                  "请直接依据工具结果作答，严禁回答“暂无可用文本片段”或“未找到”；"
+                  "图谱类结果按 summary/pillars/local_edges 的字段如实整理（基石论文列出名称、被引次数/入度）；"
+                  "若工具是 citation_graph 且返回了 report，就直接以 report 的全局结论为骨架输出一份"
+                  "（概览行、已选文献互引、基石论文列表），严禁按文献拆开把同一份基石清单重复罗列多遍；"
+                  "若工具是 generate_review / future_work：直接以返回的 review / future_work 文本为正文整理输出，"
+                  "保留其中每个 [Page X] 及其所属文献（对照 page_map），不要删改来源或另行编造页码；"
+                  "严禁写“未在参考内容中提供/未在工具结果中提供”，也严禁基于标题给一般性建议或自行补充方向；"
+                  "工具结果里没有覆盖的文献内容就不要展开，只如实整理工具已返回的部分；"
+                  "综述/框架/检索类结果按返回字段整理；若工具是 translate_academic：只输出英文译文本身，"
+                  "严禁在译文末尾或任何位置附加 [Page X] / Page N 等页码；不得编造工具结果里没有的内容。")
     system_prompt = (
         "你是 PaperPilot 智能科研 Agent，具备任务规划、工具调用与自我校验能力。\n"
         + _RULES + multi
@@ -2188,12 +2475,19 @@ def _normalize_page_forms(text: str) -> str:
         num = m.group(1) or m.group(2)
         return f"[Page {num}]"
 
-    t = _PAGE_QUOTED_RE.sub(_rep, text)
+    t = re.sub(r"[\[【（(]\s*[^\[\]【】（）()\n]{0,80}?[|｜]\s*Page\s*(\d+(?:\s*[,，、]\s*\d+)*)\s*[\]】）)]",
+               lambda m: f"[Page {m.group(1)}]", text)
+    t = _PAGE_QUOTED_RE.sub(_rep, t)
     t = _PAGE_LEAD_RE.sub(lambda m: f"[Page {m.group(1) or m.group(2)}]", t)
     t = _PAGE_PAREN_P_RE.sub(lambda m: f" [Page {m.group(1)}] ", t)
     t = re.sub(r"[（(]\s*(\[Page \d+\])\s*[）)]", r"\1", t)
     if not _PAGE_CITE_RE.search(t):
         t = _PAGE_PLAIN_ZH_RE.sub(lambda m: f"[Page {m.group(1)}]", t)
+    # ④ 清掉非法的纯数字引用（如句尾孤立的 [7]）：规则要求引用只能写 [Page X]；表格行内的 [18] 属原表内容，保留
+    t = "\n".join(
+        ln if ln.lstrip().startswith("|") else re.sub(r"[ \t]*\[\d{1,3}\]", "", ln)
+        for ln in t.split("\n")
+    )
     return t
 
 
@@ -2320,7 +2614,18 @@ def _preclean_cites(answer: str, ctx: Dict[str, Any]) -> str:
     若清理后一个合法引用都不剩，则原样返回，交给 Critic 要求补引用。"""
     text = answer or ""
     valid = {str(p) for p in (ctx.get("pages") or set())}
-    if not text or not valid or not _PAGE_CITE_RE.search(text):
+    if not text:
+        return text
+    if not valid and not ctx.get("chunks"):
+        # 纯工具结果（图谱/综述/arXiv/翻译等）没有可溯源页码：删掉模型自造的 [Page X] 与裸写 Page N
+        cleaned = _PAGE_CITE_RE.sub("", text)
+        cleaned = re.sub(r"(?<![A-Za-z\[])Page\s+\d+(?:\s*[,，、]\s*\d+)*", "", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"[ \t]+([，。；、,.;])", r"\1", cleaned)
+        return cleaned.strip()
+    if not _PAGE_CITE_RE.search(text):
+        return text
+    if not valid:
         return text
     lim = max(1, _cite_limit(ctx))
     kept: List[str] = []
@@ -2366,7 +2671,7 @@ def _ensure_cited_if_single_page(answer: str, ctx: Dict[str, Any]) -> str:
     """回答没有任何 [Page X] 且本轮参考内容只来自一个页面：全部内容都只能出自该页，
     在文末补一个 [Page X]（如 Table 题模型只输出 markdown 表、漏标页），避免 Critic 白拦一轮。"""
     text = answer or ""
-    if not text.strip() or _PAGE_CITE_RE.search(text):
+    if not text.strip() or _PAGE_CITE_RE.search(text) or ctx.get("_no_cite_mode"):
         return text
     if _REFUSAL_TEXT_RE.search(text) or len(text.strip()) < 12:
         return text
@@ -2377,7 +2682,102 @@ def _ensure_cited_if_single_page(answer: str, ctx: Dict[str, Any]) -> str:
     pg = pgs[0]
     if pg not in {str(p) for p in (ctx.get("pages") or set())}:
         return text
+    # 末句本身是否定/未提供结论时不要在文末硬挂页码（否则“无法给出机构信息 [Page 1]”像有出处）
+    tail = [s for s in re.split(r"[。！？!?\n]+", text) if s.strip()]
+    if tail and _ABSENT_CLAUSE_RE.search(tail[-1]):
+        return text
     return text.rstrip() + f" [Page {pg}]"
+
+
+_ABSENT_CLAUSE_RE = re.compile(
+    r"(未在文献中找到|未能在文献中找到|未找到|没有找到|未能找到|未提及|未涉及|没有提到|没有提及|"
+    r"未包含|没有包含|未给出|没有给出|未提供|没有提供|并未提供|并未提及|并未给出|并未涉及|"
+    r"没有涉及|没有提供|不涉及|不包含|未讨论|没有讨论|无法确认|无法回答|无法给出|"
+    r"抱歉，我是科研助手)")
+
+_NEG_HEAD_FILLER_RE = re.compile(
+    r"(参考内容|参考文献|参考材料|参考|文献|书中|文中|本书|本文|原文|内容|上下文|材料|资料|提供|上述|以上|"
+    r"这些|该|本|的|在|中|里|根据|从|其中|但|但是|而|而且|并且|且|也|同样|另外|此外|因此|所以|不过|"
+    r"然而|并|还|又|都|均|则|就|是|有|显示|表明|介绍|讨论|提到|提及|说明|指出|总结|概括|来说|综上)")
+
+
+def _has_positive_claim(head: str) -> bool:
+    rest = _NEG_HEAD_FILLER_RE.sub("", head or "")
+    rest = re.sub(r"[\s，,。；;：:、（）()《》“”\"'—\-…·]+", "", rest)
+    return len(rest) >= 4
+
+
+def _strip_cites_on_absent(answer: str) -> str:
+    """否定表述不挂依据页码：按句处理——
+    1) 整句只是否定结论（否定词前没有实质肯定内容）→ 删掉该句全部 [Page X]；
+    2) 一句里先肯定后否定（“介绍了…但没有提及量子计算 [Page 39]”）→ 只删否定词之后的 [Page X]，
+       肯定部分自己的页码保留。"""
+    text = answer or ""
+    if not text.strip() or not _PAGE_CITE_RE.search(text):
+        return text
+    out: List[str] = []
+    changed = False
+    segs = re.split(r"(?<=[。！？!?\n])", text)
+    merged: List[str] = []
+    for seg in segs:
+        # 句号之后单独飘着的 " [Page 1]" 并回上一句，才能跟着上一句一起判定
+        if merged and not re.sub(r"\[Page[^\]]*\]", "", seg).strip(" \t\r\n"):
+            merged[-1] = merged[-1] + seg
+        else:
+            merged.append(seg)
+    for seg in merged:
+        if not seg.strip() or not _PAGE_CITE_RE.search(seg):
+            out.append(seg)
+            continue
+        m = _ABSENT_CLAUSE_RE.search(seg)
+        if not m:
+            out.append(seg)
+            continue
+        if not _has_positive_claim(seg[: m.start()]):
+            new_seg = _PAGE_CITE_RE.sub("", seg)
+        else:
+            new_seg = _PAGE_CITE_RE.sub(
+                lambda cm: "" if cm.start() > m.start() else cm.group(0), seg)
+        if new_seg != seg:
+            changed = True
+        out.append(new_seg)
+    if not changed:
+        return text
+    cleaned = "".join(out)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([，。；、,.;])", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)[ \t]+$", "", cleaned)
+    return cleaned.strip()
+
+
+_OFFTOPIC_ECHO_RE = re.compile(
+    r"抱歉[，,]\s*我是科研助手[，,]\s*只能回答与学术文献相关的问题[。！!]?\s*")
+
+
+def _strip_offtopic_echo(answer: str) -> str:
+    """模型把“只能回答学术文献问题”的拒答套话串进正常回答开头时删掉该句（整篇只有这句才保留）。"""
+    text = answer or ""
+    if not _OFFTOPIC_ECHO_RE.search(text):
+        return text
+    rest = _OFFTOPIC_ECHO_RE.sub("", text).strip()
+    if len(rest) < 6:
+        return text
+    return rest
+
+
+def _low_rel_finalize(answer: str, ctx: Dict[str, Any]) -> str:
+    """低相关题（问题主题词在参考内容里完全没出现）且最终回答没有任何原文页码 → 统一收口为干净拒答，
+    避免“抱歉我是科研助手… / 根据参考内容概括…”之类脏话术或常识性描述混进答案。"""
+    if not ctx.get("_low_rel"):
+        return answer
+    text = (answer or "").strip()
+    if not text:
+        return text
+    if _PAGE_CITE_RE.search(text):
+        return text
+    if len(text) <= 30 and _ABSENT_CLAUSE_RE.search(text):
+        return text
+    return "未在文献中找到相关数据。"
 
 
 def _dup_value_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
@@ -2580,6 +2980,8 @@ def _compare_sources_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
     page_src: Dict[str, set] = {}
     for c in ctx.get("chunks") or []:
         page_src.setdefault(str(c.get("page")), set()).add(str(c.get("source")))
+    for p, s in (ctx.get("_tool_page_src") or {}).items():
+        page_src.setdefault(str(p), set()).update(s)
     srcs = set()
     for p in cited:
         srcs |= page_src.get(p, set())
@@ -2607,6 +3009,8 @@ def _page_attribution_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
     src_by_page: Dict[str, set] = {}
     for c in ctx.get("chunks") or []:
         src_by_page.setdefault(str(c.get("page")), set()).add(str(c.get("source")))
+    for p, s in (ctx.get("_tool_page_src") or {}).items():
+        src_by_page.setdefault(str(p), set()).update(s)
     issues: List[str] = []
     for seg in re.split(r"\n+", answer or ""):
         seg = seg.strip()
@@ -2678,6 +3082,92 @@ def _topic_fluff_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
             "只依据《相关章节》给出的章/小节标题与起始页，说明该篇在哪个章/小节讲到这个主题、侧重是什么"]
 
 
+def _meta_coverage_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
+    """多篇已选时问元信息（标题/作者/机构）：回答必须覆盖每一篇，不得只答其中一篇；
+    问的是机构时，每篇还必须给出机构名或明确写“该篇未提供机构”。"""
+    if not ctx.get("_meta_mode"):
+        return []
+    docs = [str(d) for d in (ctx.get("_meta_docs") or []) if str(d).strip()]
+    if len(docs) < 2:
+        return []
+    reg = _registry(ctx.get("deps") or {})
+    body = answer or ""
+    msg = str(ctx.get("message") or "")
+    ask_org = bool(re.search(r"机构|单位|大学|公司|所属|实验室|affiliation", msg, re.I))
+    missing: List[str] = []
+    miss_org: List[str] = []
+    # 各篇在回答里的起始位置（标题或第一作者），用来切出“属于这一篇的那段话”
+    starts: Dict[str, int] = {}
+    metas: Dict[str, Dict[str, Any]] = {}
+    for d in docs:
+        meta = (reg.get(d) or {}).get("meta") or {}
+        metas[d] = meta
+        title = str(meta.get("title") or "").strip()
+        authors = [str(x).strip() for x in _as_list(meta.get("authors")) if str(x).strip()]
+        keys = [k for k in ([title] + authors[:1]) if k]
+        pos = [body.find(k[:18]) for k in keys if k and body.find(k[:18]) >= 0]
+        if keys and not pos:
+            missing.append(f"《{title or d}》")
+        elif pos:
+            starts[d] = min(pos)
+    ordered = sorted(starts.items(), key=lambda kv: kv[1])
+    seg_of: Dict[str, str] = {}
+    for i, (d, st) in enumerate(ordered):
+        en = ordered[i + 1][1] if i + 1 < len(ordered) else len(body)
+        seg_of[d] = body[st:en]
+    if ask_org and not missing:
+        for d in docs:
+            meta = metas[d]
+            title = str(meta.get("title") or "").strip() or d
+            affs = [str(x).strip() for x in _as_list(meta.get("affiliations")) if str(x).strip()]
+            seg = seg_of.get(d, "")
+            ok = any(a and a in seg for a in affs) or bool(re.search(
+                r"(?:未提供|未给出|未注明|未标明|没有|无|缺少|未列出|未写).{0,4}(?:机构|单位|所属)"
+                r"|(?:机构|单位|所属).{0,6}(?:未提供|未给出|未注明|未标明|没有|缺失|为空|不详)", seg))
+            if not ok:
+                miss_org.append(f"《{title}》")
+    if missing or miss_org:
+        bits = []
+        if missing:
+            bits.append("回答缺少 " + "、".join(missing) + " 的信息")
+        if miss_org:
+            bits.append("回答没有说明 " + "、".join(miss_org) + " 的机构（该篇没有机构也要明确写“该篇未提供机构”）")
+        return ["已选多篇文献且问的是文献元信息：" + "；".join(bits)
+                + "；请逐篇分别给出标题、作者、机构（该篇没有机构就写“该篇未提供机构”），"
+                  "每篇以《标题》开头标明归属并标 [Page 1]，不得只答其中一篇"]
+    return []
+
+
+def _topic_absent_issues(answer: str, ctx: Dict[str, Any]) -> List[str]:
+    """低相关题防“拿常识硬答再挂页码”：检索片段里没有出现问题主题词，却引用了某页 → 该页原文也没这个主题，
+    属于用背景知识编的回答。要求改为如实拒答（不带页码）。"""
+    if not ctx.get("_low_rel"):
+        return []
+    core = str(ctx.get("_query_core") or "").strip()
+    if len(core) < 2:
+        return []
+    body = answer or ""
+    if _ABSENT_CLAUSE_RE.search(body):
+        return []
+    if not _cited_pages(body):
+        # 参考内容没有这个主题，回答却既没拒答也没标页码地介绍该主题 → 纯常识编造
+        return [f"问题主题「{core}」在参考内容中没有出现，回答却在介绍该主题的内容：属于用常识/背景知识作答；"
+                f"必须只回答“未在文献中找到相关数据。”，不得介绍文献之外的内容"]
+    pages = _page_texts(ctx)
+    cps = [p for p in dict.fromkeys(_cited_pages(answer or "")) if p in pages]
+    if not cps:
+        return []
+    blob = "".join(str(pages.get(p) or "") for p in cps).lower()
+    if core in blob:
+        return []
+    toks = list(dict.fromkeys(_bm25_tokens(core)))
+    hit = sum(1 for t in toks if t in blob)
+    if toks and hit / len(toks) >= 0.5:
+        return []
+    return [f"问题主题「{core}」在参考内容与所引页原文中都没有出现：这是用常识/背景知识编的回答并硬挂页码；"
+            f"必须只回答“未在文献中找到相关数据。”（不要带任何 [Page X]），不得介绍文献之外的内容"]
+
+
 def critic_check(answer: str, ctx: Dict[str, Any]) -> List[str]:
     """确定性校验：回答中的 [Page X] 必须在检索上下文真实出现过。"""
     issues: List[str] = []
@@ -2694,22 +3184,31 @@ def critic_check(answer: str, ctx: Dict[str, Any]) -> List[str]:
         max_cites = _cite_limit(ctx)
         if len(uniq) > max_cites:
             issues.append(f"页码标注过多（{len(uniq)} 个），只保留最核心的最多 {max_cites} 个")
-    if ctx.get("chunks") and not cited:
+    if ctx.get("chunks") and not cited and not ctx.get("_no_cite_mode"):
         # 有检索上下文（说明是事实类提问）却一个页码都没有：修订时把引用删光了，必须打回
         body = answer.strip()
-        no_cite_ok = any(k in body for k in (
+        no_cite_ok = bool(_ABSENT_CLAUSE_RE.search(body)) or any(k in body for k in (
             "未在文献中找到相关数据", "未找到相关", "没有找到相关", "无法确认",
-            "抱歉，我是科研助手", "无法回答",
+            "抱歉，我是科研助手", "无法回答", "未在文献中找到", "未提及", "没有提到", "未涉及",
         ))
         if not no_cite_ok and len(body) >= 24:
             issues.append("回答缺少来源页码：事实性陈述句末必须附 [Page X]（保留最核心的 1~2 个，不要删光）")
-    if ctx.get("chunks"):
+    if ctx.get("chunks") and not ctx.get("_no_cite_mode"):
         issues.extend(_numeric_issues(answer, ctx))
         issues.extend(_dup_value_issues(answer, ctx))
         issues.extend(_entity_cite_issues(answer, ctx))
         issues.extend(_dataset_coverage_issues(answer, ctx))
         issues.extend(_point_issues(answer, ctx))
         issues.extend(_multi_value_issues(answer, ctx))
+        issues.extend(_meta_coverage_issues(answer, ctx))
+        issues.extend(_topic_absent_issues(answer, ctx))
+        issues.extend(_table_focus_issues(answer, ctx))
+    if not ctx.get("chunks") and re.search(
+            r"未在(?:参考内容|工具结果|工具|检索结果)(?:中|里)?(?:提供|给出|包含|找到)|"
+            r"参考内容(?:中|里)?(?:未|没有)(?:提供|给出|包含)|"
+            r"基于(?:其|该文献的?|文献)?标题.{0,12}(?:一般性|推测|建议)|一般性建议", answer or ""):
+        issues.append("工具结果模式：不得声称参考内容未提供某篇文献，也不得基于标题给一般性建议或自行补充内容；"
+                      "请只按工具返回结果如实整理（工具结果没有覆盖的文献内容就不要展开）")
     if ctx.get("_chapter_mode") and re.search(r"未在文献中找到|未找到相关|没有找到相关|具体页码未", answer or ""):
         issues.append("章节概览已提供本章小节与原文依据，不要写“未在文献中找到相关数据”之类残句；"
                       "请按本章小节列出 2~4 个编号要点，并给每个要点标所在小节页 [Page X]")
@@ -2748,7 +3247,7 @@ def _stream_answer(deps: Dict[str, Any], messages: List[Dict[str, str]]):
 
 
 _REFUSAL_TEXT_RE = re.compile(
-    r"未在文献中找到相关数据|未找到相关|没有找到相关|抱歉，我是科研助手|无法确认|无法回答|未能找到")
+    r"未在文献中找到相关数据|未在文献中找到|未找到相关|没有找到相关|抱歉，我是科研助手|无法确认|无法回答|未能找到")
 
 
 def _sanitize_answer(answer: str, ctx: Dict[str, Any]) -> str:
@@ -2777,10 +3276,37 @@ def _sanitize_answer(answer: str, ctx: Dict[str, Any]) -> str:
     text = re.sub(r"[ \t]+([，。；、,.;])", r"\1", text)
     text = re.sub(r"(?m)[ \t]+$", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    # 表格重点行仍缺数值：确定性附上原文重建表，保证数值完整、可逐格核对
+    if ctx.get("_table_focus") and ctx.get("_table_grid_md") and _table_focus_issues(text, ctx):
+        pg = str(ctx.get("_table_page") or "")
+        cap = str(ctx.get("_table_caption") or "")
+        add = "\n\n【原文表格重建（逐格转录）】" + (f" {cap}" if cap else "") + "\n" + str(ctx["_table_grid_md"])
+        if pg and f"[Page {pg}]" not in text:
+            add += f"\n[Page {pg}]"
+        text = text.rstrip() + add
     if (ctx.get("chunks") and valid and not _PAGE_CITE_RE.search(text)
+            and not ctx.get("_no_cite_mode")
             and not _REFUSAL_TEXT_RE.search(text or "")):
         return "未能在文献中找到有据可查的相关内容。"
     return text
+
+
+def _graph_report_clean(answer: str, trace: List[Dict[str, Any]]) -> str:
+    """图谱题兜底：模型若把同一份全局基石清单按文献重复罗列两遍，直接用工具 report 输出一份。"""
+    rep = ""
+    for t in (trace or []):
+        if t.get("tool") == "citation_graph" and t.get("ok") and isinstance(t.get("result"), dict):
+            rep = str(t["result"].get("report") or "").strip()
+    if not rep:
+        return answer
+    names = [x.strip() for x in re.findall(r"(?m)^\s*\d+[.、]\s*([^（(\n]+)", rep) if x.strip()]
+    dup = answer.count("引用图谱概览") >= 2 or (answer.count("引用图谱") >= 2 and answer.count("基石论文") >= 2)
+    if names and len(names[0]) >= 4 and answer.count(names[0][:14]) >= 2:
+        dup = True
+    if not dup:
+        return answer
+    return "以下是已选文献合并后的引用图谱与基石论文（全局一份）：\n\n" + rep
+
 
 
 async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
@@ -2801,6 +3327,10 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
     if compare_ctx:
         # 双文献对比永远同时看两篇（不因某轮单篇聚焦把 target_docs 缩成单篇 → 否则可能只剩一篇
         # 检索不到另一篇，模型直接回“没有两篇文献内容”）
+        target_docs = list(orig_docs)
+        focus_status = ""
+    elif len(orig_docs) >= 2 and _is_meta_like(message) and not _is_compare_query(message):
+        # 已选多篇时问“这篇论文的标题/作者/机构/摘要”：逐篇作答，不静默收敛成只答其中一篇
         target_docs = list(orig_docs)
         focus_status = ""
     ctx: Dict[str, Any] = {
@@ -2836,13 +3366,32 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
             return
         # ---------- 1. Planner ----------
         yield _sse({"type": "stage", "stage": "plan", "text": "Planner：拆解任务、生成执行计划…"})
-        if _caption_like(message) or _is_chapter_like(message) or _is_meta_like(message) \
+        if _TRANSLATE_Q_RE.search(message):
+            # 中译英：确定性单步路由到 translate_academic，避免被“摘要”误判成元信息题去检索
+            plan = [{
+                "id": 1, "tool": "translate_academic",
+                "args": {"text": _translate_text(message)},
+                "depends_on": [], "why": "学术翻译：中译英（只输出译文，不附页码）",
+            }]
+        elif _caption_like(message) or _is_chapter_like(message) or _is_meta_like(message) \
                 or _docinfo_like(message):
             # 特殊题型（图表题号 / 章节 / 元数据）：确定性单步路由，避免 Planner 把 Table 2 当第 2 页、
             # 把「第 2 章」当第 2 页、对作者机构问题去普通检索后误拒答。
             plan = [{
                 "id": 1, "tool": "search_local", "args": {"query": message},
                 "depends_on": [], "why": "特殊题型路由：图表题注/章节目录/文献元数据",
+            }]
+        elif _FUTURE_Q_RE.search(message) and target_docs:
+            plan = [{
+                "id": 1, "tool": "future_work",
+                "args": {"doc_name": target_docs[0], "doc_names": target_docs},
+                "depends_on": [], "why": "未来工作：确定性聚合各篇文献的未来方向与时间线",
+            }]
+        elif _REVIEW_Q_RE.search(message) and target_docs:
+            plan = [{
+                "id": 1, "tool": "generate_review",
+                "args": {"topic": message, "doc_names": target_docs},
+                "depends_on": [], "why": "文献综述：确定性聚合各篇文献生成综述",
             }]
         elif compare_ctx and not _SPECIFIC_RE.search(message):
             # 多文献对比：确定性收敛为单步档案检索（逐篇摘要 + 目录/方法概览），
@@ -2897,6 +3446,39 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
                     yield _sse({"type": "framework", "payload": res})
 
         # ---------- 3. Synthesizer（流式） ----------
+        # 综述/未来工作工具自带的页码归属（page_map）登记为合法页，供引用清理与 Critic 校验使用
+        for t in trace:
+            if t.get("ok") and t.get("tool") in ("generate_review", "future_work") \
+                    and isinstance(t.get("result"), dict):
+                for item in (t["result"].get("page_map") or []):
+                    pg = str(item.get("page") or "").strip()
+                    doc = str(item.get("doc") or "").strip()
+                    if not pg:
+                        continue
+                    ctx["pages"].add(pg)
+                    if doc:
+                        ctx.setdefault("_tool_page_src", {}).setdefault(pg, set()).add(doc)
+        # 纯翻译：直接输出工具译文（不经 LLM 二次改写，避免混入中文残词/页码）
+        _tr = [t for t in trace if t.get("ok") and t.get("tool") == "translate_academic"]
+        if _tr and all(t.get("tool") == "translate_academic" for t in trace):
+            _txt = str((_tr[0].get("result") or {}).get("result") or "").strip()
+            if _txt:
+                yield _sse({"type": "stage", "stage": "write", "text": "Synthesizer：输出学术英文译文…"})
+                yield _sse({"type": "delta", "text": _txt})
+                yield _sse({"type": "critic", "pass": True, "issues": []})
+                yield _sse({"type": "done", "answer": _txt, "conversation_id": conv_id,
+                            "framework_payload": None, "pages": [],
+                            "steps": [{"id": t["id"], "tool": t["tool"], "ok": t["ok"], "ms": t["ms"]}
+                                      for t in trace]})
+                _save_memory(deps, conv_id, message, _txt, bucket,
+                             focus_doc=ctx.get("focus_doc") or "", docs=target_docs)
+                fn_after = deps.get("after_turn")
+                if callable(fn_after):
+                    try:
+                        fn_after(conv_id, bucket)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
         yield _sse({"type": "stage", "stage": "write", "text": "Synthesizer：基于工具结果生成回答…"})
         messages = _build_answer_messages(ctx, trace)
         answer = ""
@@ -2934,14 +3516,29 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
                         retry += delta
                 except Exception:  # noqa: BLE001
                     retry = ""
-                if retry.strip() and not _REFUSAL_TEXT_RE.search(retry):
+                if retry.strip() and not _REFUSAL_TEXT_RE.search(retry) and not _ABSENT_CLAUSE_RE.search(retry):
                     answer = retry
                     yield _sse({"type": "revision", "text": answer})
 
+        # 纯翻译结果：翻译正文不应带页码（Planner 可能先跑了检索，chunks 非空导致 _preclean_cites 未清）
+        _ok_tools = [t.get("tool") for t in trace if t.get("ok")]
+        _content_tools = ("generate_review", "future_work", "citation_graph", "generate_framework",
+                          "ref_quality", "ref_drill", "search_arxiv")
+        if "translate_academic" in _ok_tools and not any(n in _ok_tools for n in _content_tools):
+            ctx["_no_cite_mode"] = True
+            tclean = _PAGE_CITE_RE.sub("", answer or "")
+            tclean = re.sub(r"(?<![A-Za-z\[])Page\s+\d+(?:\s*[,，、]\s*\d+)*", "", tclean)
+            tclean = re.sub(r"[ \t]{2,}", " ", tclean)
+            tclean = re.sub(r"[ \t]+([，。；、,.;])", r"\1", tclean)
+            tclean = re.sub(r"\n{3,}", "\n\n", tclean).strip()
+            if tclean and tclean != answer:
+                answer = tclean
+                yield _sse({"type": "revision", "text": answer})
         # ---------- 3.8 自检前确定性清理：页码格式统一 + 引用归页 + 非法/超限页码清理 ----------
         # 机械类引用问题先用代码修掉（模型写成《第7页》、数字挂错页、超限、引了不存在页），避免 Critic 白拦一轮
         norm = _normalize_page_forms(answer)
         norm = _clean_topic_fluff(norm, ctx)
+        norm = _strip_offtopic_echo(norm)
         if norm != answer and norm.strip():
             answer = norm
             yield _sse({"type": "revision", "text": answer})
@@ -2953,9 +3550,17 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
         if cleaned.strip() and cleaned != answer:
             answer = cleaned
             yield _sse({"type": "revision", "text": answer})
+        absent = _strip_cites_on_absent(answer)
+        if absent and absent != answer:
+            answer = absent
+            yield _sse({"type": "revision", "text": answer})
         cited_ok = _ensure_cited_if_single_page(answer, ctx)
         if cited_ok.strip() and cited_ok != answer:
             answer = cited_ok
+            yield _sse({"type": "revision", "text": answer})
+        gclean = _graph_report_clean(answer, trace)
+        if gclean.strip() and gclean != answer:
+            answer = gclean
             yield _sse({"type": "revision", "text": answer})
 
         # ---------- 4. Critic（确定性校验 + 最多 agent_max_rounds 轮修订） ----------
@@ -2967,21 +3572,30 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
             yield _sse({"type": "stage", "stage": "revise",
                         "text": f"Critic：拦截 {len(issues)} 处问题，自动修订（第 {round_no + 1} 轮）…"})
             max_cites = _cite_limit(ctx)
-            fix_msgs = messages + [
-                {"role": "assistant", "content": answer},
-                {"role": "user", "content": "【自检未通过】" + "；".join(issues)
-                 + f"。请重写完整答案：必须至少保留 1 个最核心的来源页码（严格写成 [Page X]，最多 {max_cites} 个），"
-                   "不要写成 [7]、《第7页》或（第7页），也不要删光引用；只允许引用参考内容中给出的页码；"
-                   "被指出乱引的页面必须删除或改引真正出现该术语/数值的页（不能仅因该页码在上下文里就保留）；"
-                   "数值必须出现在它所标注的那一页原文里（不确定页码就删掉该数值）；"
-                   "并列两项（如 英德/英法）必须分别给出各自数值并各标页码；"
-                   "多文献对比须为每篇至少标 1 个页码并写明属于哪篇，且只引《相关章节（据目录定位）》给出的起始页，"
-                   "按章节标题概括，不写“全面介绍/历史发展/多个领域/生成模型/强化学习”等标题没有的内容；"
-                   "章节题按小节列 2~4 个要点并分别标页，不得写“未在文献中找到”残句；"
-                   "用户指定“分 N 点”时必须用 1./2./… 编号恰好列出 N 个要点；"
-                   "确无依据时才回答“未在文献中找到相关数据。”且不要带任何页码。"
-                   f"（这是第 {round_no} 次修订；若再违反，系统会直接删除非法页码并只保留前 {max_cites} 个合法页码）"},
-            ]
+            if ctx.get("_low_rel"):
+                # 低相关题：参考内容里根本没有这个主题，修订时绝不能再催“必须保留页码”，否则逼模型编造
+                fix_msgs = messages + [
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": "【自检未通过】" + "；".join(issues)
+                     + "。问题主题在参考内容中没有出现：只允许回答“未在文献中找到相关数据。”（不要带任何 [Page X]），"
+                       "不得用常识/背景知识介绍该主题，不得给文献外内容挂页码，也不要改写为其它拒答套话。"},
+                ]
+            else:
+                fix_msgs = messages + [
+                    {"role": "assistant", "content": answer},
+                    {"role": "user", "content": "【自检未通过】" + "；".join(issues)
+                     + f"。请重写完整答案：必须至少保留 1 个最核心的来源页码（严格写成 [Page X]，最多 {max_cites} 个），"
+                       "不要写成 [7]、《第7页》或（第7页），也不要删光引用；只允许引用参考内容中给出的页码；"
+                       "被指出乱引的页面必须删除或改引真正出现该术语/数值的页（不能仅因该页码在上下文里就保留）；"
+                       "数值必须出现在它所标注的那一页原文里（不确定页码就删掉该数值）；"
+                       "并列两项（如 英德/英法）必须分别给出各自数值并各标页码；"
+                       "多文献对比须为每篇至少标 1 个页码并写明属于哪篇，且只引《相关章节（据目录定位）》给出的起始页，"
+                       "按章节标题概括，不写“全面介绍/历史发展/多个领域/生成模型/强化学习”等标题没有的内容；"
+                       "章节题按小节列 2~4 个要点并分别标页，不得写“未在文献中找到”残句；"
+                       "用户指定“分 N 点”时必须用 1./2./… 编号恰好列出 N 个要点；"
+                       "确无依据时才回答“未在文献中找到相关数据。”且不要带任何页码。"
+                       f"（这是第 {round_no} 次修订；若再违反，系统会直接删除非法页码并只保留前 {max_cites} 个合法页码）"},
+                ]
             revised = ""
             try:
                 for delta in _stream_answer(deps, fix_msgs):
@@ -2993,8 +3607,11 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
             # 修订稿同样先做确定性清理，避免“改对了内容却把页码写错/标多了”又白拦一轮
             fixed = _normalize_page_forms(revised)
             fixed = _clean_topic_fluff(fixed, ctx)
+            fixed = _strip_offtopic_echo(fixed)
             fixed = _align_cites(fixed, ctx)
             fixed = _preclean_cites(fixed, ctx)
+            fixed = _strip_cites_on_absent(fixed) or fixed
+            fixed = _graph_report_clean(fixed, trace)
             answer = fixed if fixed.strip() else revised
             round_no += 1
             issues = critic_check(answer, ctx)
@@ -3005,6 +3622,12 @@ async def agent_stream(req: Agent2Req, deps: Dict[str, Any]):
                 answer = cleaned
                 issues = critic_check(answer, ctx)
                 yield _sse({"type": "revision", "text": answer})
+        final_ans = _strip_offtopic_echo(answer)
+        final_ans = _low_rel_finalize(final_ans, ctx)
+        if final_ans.strip() and final_ans != answer:
+            answer = final_ans
+            issues = critic_check(answer, ctx)
+            yield _sse({"type": "revision", "text": answer})
         yield _sse({"type": "critic", "pass": not issues, "issues": issues})
 
         # ---------- 5. Done ----------

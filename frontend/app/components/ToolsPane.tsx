@@ -76,7 +76,7 @@ export default function ToolsPane({ doc, docs }: Props) {
     setReviewErr("");
     setReviewText("");
     try {
-      const out = await generateReview(reviewDoc);
+      const out = await generateReview(reviewDoc, targetDocs.length ? targetDocs : [reviewDoc]);
       setReviewText(out || "无结果");
     } catch (e: any) {
       setReviewErr(String(e?.message || e));

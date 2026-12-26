@@ -549,6 +549,7 @@ export default function Home() {
         open={arxivOpen}
         onClose={() => setArxivOpen(false)}
         onDownloaded={onArxivDownloaded}
+        docs={docs.map((d) => d.name)}
       />
     </div>
   );

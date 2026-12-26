@@ -115,6 +115,7 @@ export interface DocTable {
   rows: number;
   cols: number;
   preview?: string[][];
+  grid?: { header?: string[]; rows?: string[][]; markdown?: string };
   scanned?: boolean;
   label?: string;
   crop?: number[];
@@ -221,6 +222,7 @@ export interface TranslateStreamBody {
   doc?: string;
   pages?: number[];
   text?: string;
+  all?: boolean;
 }
 
 export async function translateStream(
@@ -342,6 +344,78 @@ export async function downloadArxiv(
 }
 
 /* ------------------------------------------------------------------ */
+/* 模块四增强：引用含金量 / 参考文献下钻 / 定期追踪                     */
+/* ------------------------------------------------------------------ */
+export interface RefQualityItem {
+  n: string;
+  text: string;
+  page?: number | string;
+  in_text: number;
+  substantive: number;
+  perfunctory: number;
+  score: number;
+  grade: string;
+  keep: boolean;
+  reason: string;
+  contexts?: string[];
+}
+
+export interface RefQualityResult {
+  doc?: string;
+  total?: number;
+  kept?: number;
+  dropped?: number;
+  items?: RefQualityItem[];
+  message?: string;
+  error?: string;
+}
+
+export async function fetchRefQuality(doc: string): Promise<RefQualityResult> {
+  return postJson<RefQualityResult>("/ref_quality", { doc_filter: doc, doc_filters: [doc] });
+}
+
+export interface RefDrillItem {
+  ref: RefQualityItem;
+  query_title: string;
+  matches: ArxivPaper[];
+  error?: string;
+}
+
+export interface RefDrillResult {
+  doc?: string;
+  total?: number;
+  kept?: number;
+  items?: RefDrillItem[];
+  error?: string;
+}
+
+export async function refDrill(doc: string, topK = 4): Promise<RefDrillResult> {
+  return postJson<RefDrillResult>("/ref_drill", { doc, top_k: topK });
+}
+
+export interface ArxivTrackResult {
+  last_refresh?: number;
+  last_refresh_text?: string;
+  interval_hours?: number;
+  category?: string;
+  items?: ArxivPaper[];
+  new_count?: number;
+  error?: string;
+}
+
+export async function getArxivTrack(): Promise<ArxivTrackResult> {
+  const res = await fetch(`${API_BASE}/arxiv_track`);
+  if (!res.ok) throw new Error(`读取追踪失败：${await errText(res)}`);
+  return (await res.json()) as ArxivTrackResult;
+}
+
+export async function refreshArxivTrack(): Promise<ArxivTrackResult> {
+  const res = await fetch(`${API_BASE}/arxiv_track`, { method: "POST" });
+  if (!res.ok) throw new Error(`刷新追踪失败：${await errText(res)}`);
+  return (await res.json()) as ArxivTrackResult;
+}
+
+/* ------------------------------------------------------------------ */
 /* 科研工具：对比 / 综述 / 未来方向 / 去重与差异                        */
 /* ------------------------------------------------------------------ */
 export async function compareDocs(docNames: string[], aspect = ""): Promise<string> {
@@ -353,8 +427,8 @@ export async function compareDocs(docNames: string[], aspect = ""): Promise<stri
   return String(data.compare || "");
 }
 
-export async function generateReview(topic: string): Promise<string> {
-  const data = await postJson<{ review?: string; error?: string }>("/generate_review", { topic });
+export async function generateReview(topic: string, docs: string[] = []): Promise<string> {
+  const data = await postJson<{ review?: string; error?: string }>("/generate_review", { topic, docs });
   if (data.error) throw new Error(data.error);
   return String(data.review || "");
 }

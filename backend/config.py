@@ -80,7 +80,7 @@ CONFIG = {
     "diff_prompt_chars": _int("DIFF_PROMPT_CHARS", 3000),
     "diff_summary_sentences": _int("DIFF_SUMMARY_SENTENCES", 3),
     "structure_max_tables": _int("STRUCTURE_MAX_TABLES", 20),  # 单篇文献最多抽取的表格数
-    "structure_max_formulas": _int("STRUCTURE_MAX_FORMULAS", 40),  # 单篇文献最多保留/转换的公式片段数
+    "structure_max_formulas": _int("STRUCTURE_MAX_FORMULAS", 200),  # 单篇文献最多保留/转换的公式片段数
     "doc_asset_dir": os.path.join(BASE_DIR, "doc_assets"),         # 图表页渲染图（供解析卡片展示）
     "asset_render_dpi": _int("ASSET_RENDER_DPI", 110),             # 图表页预览图 DPI
     "structure_max_assets": _int("STRUCTURE_MAX_ASSETS", 12),      # 单篇文献最多渲染的图表页数
@@ -113,6 +113,11 @@ CONFIG = {
     "arxiv_download_timeout": _int("ARXIV_DOWNLOAD_TIMEOUT", 60),
     "arxiv_agent_fetch_n": _int("ARXIV_AGENT_FETCH_N", 5),
     "arxiv_user_agent": os.getenv("ARXIV_USER_AGENT", "Mozilla/5.0 PaperPilot/1.0"),
+    # 模块四增强：定期追踪缓存 + 刷新间隔（小时）+ 每次拉取条数
+    "arxiv_track_path": os.getenv("ARXIV_TRACK_PATH", os.path.join(BASE_DIR, "arxiv_track.json")),
+    "arxiv_track_interval_hours": _float("ARXIV_TRACK_INTERVAL_HOURS", 6),
+    "arxiv_track_max": _int("ARXIV_TRACK_MAX", 12),
+    "arxiv_track_auto": os.getenv("ARXIV_TRACK_AUTO", "1") not in {"0", "false", "False", "no"},
     "arxiv_sort_by": os.getenv("ARXIV_SORT_BY", "submittedDate"),
     "arxiv_sort_order": os.getenv("ARXIV_SORT_ORDER", "descending"),
     "arxiv_authors_max": _int("ARXIV_AUTHORS_MAX", 5),
